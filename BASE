@@ -1,0 +1,4 @@
+base: 6d1ccfd173d10703c8376164c7476f6ac89af83d
+upstream: https://github.com/pingdotgg/t3code
+generated: 2026-12-10
+apply: git apply --index patches/0001-trello-tracker.patch

@@ -1,0 +1,3924 @@
+diff --git a/apps/mobile/src/features/settings/components/IssueTrackerSection.tsx b/apps/mobile/src/features/settings/components/IssueTrackerSection.tsx
+index 78b6e61b4d..13108789ed 100644
+--- a/apps/mobile/src/features/settings/components/IssueTrackerSection.tsx
++++ b/apps/mobile/src/features/settings/components/IssueTrackerSection.tsx
+@@ -52,6 +52,10 @@ const TRACKER_MARKS: Partial<Record<string, { readonly box: number; readonly pat
+     box: 100,
+     path: "M1.225 61.523c-.222-.949.908-1.546 1.597-.857l36.512 36.512c.69.69.092 1.82-.857 1.597C20.15 94.612 5.388 79.85 1.225 61.523ZM.002 46.889a.99.99 0 0 0 .29.76l52.062 52.061a.99.99 0 0 0 .76.29c2.765-.169 5.47-.559 8.1-1.152.75-.169 1.014-1.084.47-1.63L2.784 38.32c-.545-.545-1.46-.28-1.63.47A50.229 50.229 0 0 0 .002 46.89ZM4.472 29.34a.99.99 0 0 0 .208 1.104l64.878 64.877a.99.99 0 0 0 1.104.208 50.293 50.293 0 0 0 5.807-3.132.99.99 0 0 0 .154-1.53L9.135 23.38a.99.99 0 0 0-1.53.154 50.29 50.29 0 0 0-3.132 5.807ZM12.293 18.229c-.309-.309-.334-.803-.045-1.13C21.376 6.626 34.637 0 49.45 0 76.869 0 99.1 22.231 99.1 49.65c0 14.813-6.626 28.074-17.099 37.202-.327.29-.821.264-1.13-.045L12.293 18.23Z",
+   },
++  trello: {
++    box: 24,
++    path: "M4 2h16a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2ZM6 5a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1H6ZM14 5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-4Z",
++  },
+ };
+ 
+ /**
+diff --git a/apps/server/package.json b/apps/server/package.json
+index d6764d3ce6..4fd574bc18 100644
+--- a/apps/server/package.json
++++ b/apps/server/package.json
+@@ -43,6 +43,7 @@
+     "@muse-code/sdk": "1.4.6",
+     "@t3tools/issue-tracker-jira": "workspace:*",
+     "@t3tools/issue-tracker-linear": "workspace:*",
++    "@t3tools/issue-tracker-trello": "workspace:*",
+     "@t3tools/provider-acp": "workspace:*",
+     "@t3tools/provider-acp-registry": "workspace:*",
+     "@t3tools/provider-core": "workspace:*",
+diff --git a/apps/server/src/issue/IssueService.ts b/apps/server/src/issue/IssueService.ts
+index a0c3999812..42ec13f7b3 100644
+--- a/apps/server/src/issue/IssueService.ts
++++ b/apps/server/src/issue/IssueService.ts
+@@ -85,7 +85,15 @@ class DetailRead implements Equal.Equal {
+ 
+ /** One issue as one tracker account sees it; the host's credential is the server's own. */
+ function detailCacheKey(project: ProjectTrackerBinding, key: string): string {
+-  return [project.tracker, project.host, project.accountId ?? "", project.scope, key]
++  return [
++    project.tracker,
++    project.host,
++    project.accountId ?? "",
++    project.scope,
++    project.binding?.defaultListId ?? "",
++    (project.binding?.closedListIds ?? []).join(","),
++    key,
++  ]
+     .map((part) => part.toLowerCase())
+     .join(" ");
+ }
+@@ -112,6 +120,8 @@ interface ProjectTrackerBinding {
+   readonly scope: string;
+   /** The standalone tracker account the scope is read with; null for git hosts and first accounts. */
+   readonly accountId: IssueTrackerAccountId | null;
++  /** The binding this scope came through, for tracker hints beyond the scope; git hosts have none. */
++  readonly binding?: IssueTrackerProjectBinding;
+ }
+ 
+ /** A project the registry has a tracker for, ready to serve reads and writes. */
+@@ -252,6 +262,14 @@ const make = Effect.gen(function* () {
+   const invalidateDetail = (project: ProjectTrackerBinding, key: string) =>
+     Cache.invalidate(details, new DetailRead(detailCacheKey(project, key), Effect.never));
+ 
++  /** The scope target every tracker call is made with, binding hints included when there are any. */
++  const trackerTarget = (project: SupportedProject) => ({
++    cwd: project.project.workspaceRoot,
++    host: project.host,
++    scope: project.scope,
++    ...(project.binding === undefined ? {} : { binding: project.binding }),
++  });
++
+   const resolveStandaloneBindings = Effect.fn("IssueService.resolveStandaloneBindings")(function* (
+     binding: IssueTrackerProjectBinding | undefined,
+   ) {
+@@ -265,6 +283,7 @@ const make = Effect.gen(function* () {
+       host,
+       scope,
+       accountId,
++      binding,
+     }));
+   });
+ 
+@@ -546,9 +565,7 @@ const make = Effect.gen(function* () {
+             Effect.flatMap((filter) =>
+               project.api.listIssues({
+                 ...filter,
+-                cwd: project.project.workspaceRoot,
+-                host: project.host,
+-                scope: project.scope,
++                ...trackerTarget(project),
+                 state: input.state,
+                 limit,
+                 query: input.query,
+@@ -661,9 +678,7 @@ const make = Effect.gen(function* () {
+             detailCacheKey(project, input.key),
+             project.api
+               .getIssue({
+-                cwd: project.project.workspaceRoot,
+-                host: project.host,
+-                scope: project.scope,
++                ...trackerTarget(project),
+                 key: input.key,
+               })
+               .pipe(Effect.mapError(toIssueError("detail"))),
+@@ -677,9 +692,7 @@ const make = Effect.gen(function* () {
+       Effect.flatMap((project) => {
+         const read = project.api.getIssueLink ?? project.api.getIssue;
+         return read({
+-          cwd: project.project.workspaceRoot,
+-          host: project.host,
+-          scope: project.scope,
++          ...trackerTarget(project),
+           key: input.key,
+         }).pipe(
+           Effect.map(({ title, url, displayKey }) => ({ title, url, displayKey })),
+@@ -693,9 +706,7 @@ const make = Effect.gen(function* () {
+       Effect.flatMap((project) =>
+         project.api
+           .getComments({
+-            cwd: project.project.workspaceRoot,
+-            host: project.host,
+-            scope: project.scope,
++            ...trackerTarget(project),
+             key: input.key,
+             cursor: input.cursor,
+           })
+@@ -710,9 +721,7 @@ const make = Effect.gen(function* () {
+           ? Effect.fail(unsupported("templates", "issue templates"))
+           : project.api
+               .listTemplates({
+-                cwd: project.project.workspaceRoot,
+-                host: project.host,
+-                scope: project.scope,
++                ...trackerTarget(project),
+               })
+               .pipe(Effect.mapError(toIssueError("templates"))),
+       ),
+@@ -726,9 +735,7 @@ const make = Effect.gen(function* () {
+           ? Effect.fail(unsupported("candidates", "labels or assignees"))
+           : project.api
+               .listCandidates({
+-                cwd: project.project.workspaceRoot,
+-                host: project.host,
+-                scope: project.scope,
++                ...trackerTarget(project),
+                 ...(input.query?.trim() ? { query: input.query.trim() } : {}),
+               })
+               .pipe(Effect.mapError(toIssueError("candidates"))),
+@@ -742,9 +749,7 @@ const make = Effect.gen(function* () {
+           ? Effect.fail(unsupported("create", "filing issues"))
+           : project.api
+               .create({
+-                cwd: project.project.workspaceRoot,
+-                host: project.host,
+-                scope: project.scope,
++                ...trackerTarget(project),
+                 title: input.title,
+                 body: input.body,
+                 labels: input.labels,
+@@ -769,9 +774,7 @@ const make = Effect.gen(function* () {
+           ? Effect.fail(unsupported("comment", "comments"))
+           : project.api
+               .comment({
+-                cwd: project.project.workspaceRoot,
+-                host: project.host,
+-                scope: project.scope,
++                ...trackerTarget(project),
+                 key: input.key,
+                 body: input.body,
+                 audience: input.audience,
+@@ -802,9 +805,7 @@ const make = Effect.gen(function* () {
+           return Effect.fail(unsupported("update", "assignees"));
+         return project.api
+           .update({
+-            cwd: project.project.workspaceRoot,
+-            host: project.host,
+-            scope: project.scope,
++            ...trackerTarget(project),
+             key: input.key,
+             title: input.title,
+             body: input.body,
+@@ -825,9 +826,7 @@ const make = Effect.gen(function* () {
+           return Effect.fail(unsupported("setState", "changing an issue's state"));
+         return project.api
+           .setState({
+-            cwd: project.project.workspaceRoot,
+-            host: project.host,
+-            scope: project.scope,
++            ...trackerTarget(project),
+             key: input.key,
+             state: input.state,
+           })
+@@ -845,9 +844,7 @@ const make = Effect.gen(function* () {
+           ? Effect.fail(unsupported("react", "reactions"))
+           : project.api
+               .setReaction({
+-                cwd: project.project.workspaceRoot,
+-                host: project.host,
+-                scope: project.scope,
++                ...trackerTarget(project),
+                 key: input.key,
+                 subjectId: input.subjectId,
+                 content: input.content,
+diff --git a/apps/server/src/issue/IssueTrackerConnections.test.ts b/apps/server/src/issue/IssueTrackerConnections.test.ts
+index 58e501d700..d25e0bca4e 100644
+--- a/apps/server/src/issue/IssueTrackerConnections.test.ts
++++ b/apps/server/src/issue/IssueTrackerConnections.test.ts
+@@ -32,7 +32,14 @@ describe("IssueTrackerConnections", () => {
+         tracker: LINEAR,
+         host: "linear.app",
+         credential: { label: "API key", helpUrl: null },
++        provisioning: true,
+       },
++      provisionScope: () =>
++        Effect.succeed({
++          scope: "board_1",
++          defaultListId: "list_todo",
++          closedListIds: ["list_done"],
++        }),
+       probeCredential: ({ token }: { readonly token: string }) =>
+         token === "bad"
+           ? Effect.fail(
+@@ -105,6 +112,24 @@ describe("IssueTrackerConnections", () => {
+         bindings: { work: { tracker: LINEAR, scope: "ENG" } },
+         accountBindings: { home: { tracker: LINEAR, accountId, scope: "ENG" } },
+       });
++      // Provisioning creates the scope and binds the project with its hints in one step.
++      const provisioned = yield* connections.provisionScope({
++        tracker: LINEAR,
++        projectId: "work" as ProjectId,
++        name: "New board",
++      });
++      expect(provisioned).toEqual({
++        scope: "board_1",
++        defaultListId: "list_todo",
++        closedListIds: ["list_done"],
++      });
++      expect((yield* connections.list).bindings).toMatchObject({
++        work: { scope: "board_1", defaultListId: "list_todo", closedListIds: ["list_done"] },
++      });
++      yield* connections.bindProject({
++        projectId: "work" as ProjectId,
++        binding: { tracker: LINEAR, scope: "ENG" },
++      });
+       // An older client offers the added account's project as unbound; its unbind leaves it.
+       yield* connections.bindProject({ projectId: "home" as ProjectId, binding: null });
+       expect((yield* connections.list).accountBindings).toHaveProperty("home");
+diff --git a/apps/server/src/issue/IssueTrackerConnections.ts b/apps/server/src/issue/IssueTrackerConnections.ts
+index 624cf55fe8..3e4c11e546 100644
+--- a/apps/server/src/issue/IssueTrackerConnections.ts
++++ b/apps/server/src/issue/IssueTrackerConnections.ts
+@@ -19,12 +19,15 @@ import {
+   type IssueTrackerConnectInput,
+   type IssueTrackerConnection,
+   type IssueTrackerConnectionList,
++  type IssueTrackerProvisionInput,
++  type IssueTrackerProvisionResult,
+ } from "@t3tools/contracts";
+ import {
+   isStandaloneIssueTracker,
+   type IssueTrackerCredential,
+   type StandaloneIssueTrackerApi,
+ } from "@t3tools/source-control-core/server/IssueTracker";
++import * as IssueTrackerHost from "@t3tools/source-control-core/server/IssueTrackerHost";
+ 
+ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+ import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
+@@ -54,6 +57,13 @@ export class IssueTrackerConnections extends Context.Service<
+     readonly bindProject: (
+       input: IssueTrackerBindProjectInput,
+     ) => Effect.Effect<void, IssueTrackerConnectionError>;
++    /**
++     * Creates a fresh scope on a provisioning tracker (its own board, with template states)
++     * under the named account and binds the project to it with the hints it returns.
++     */
++    readonly provisionScope: (
++      input: IssueTrackerProvisionInput,
++    ) => Effect.Effect<IssueTrackerProvisionResult, IssueTrackerConnectionError>;
+   }
+ >()("t3/issue/IssueTrackerConnections") {}
+ 
+@@ -345,21 +355,97 @@ const make = Effect.gen(function* () {
+           Effect.mapError(secretFailure(anyTracker, "The project bindings could not be read.")),
+         )).get(input.projectId);
+       if (current !== undefined && current.accountId !== input.accountId) return;
+-    } else {
+-      yield* requireAccount(
+-        (yield* requireTracker(input.binding.tracker)).kind,
+-        input.binding.accountId,
+-      );
++    }
++    let binding = input.binding;
++    if (binding !== null) {
++      yield* requireAccount((yield* requireTracker(binding.tracker)).kind, binding.accountId);
++      // A Settings rebind carries only scopes; list hints written by provisioning would be lost
++      // on any rebind, so a same-scope rebind inherits the ones it does not name.
++      const current = (yield* bindings
++        .list(input.projectId)
++        .pipe(
++          Effect.mapError(
++            secretFailure(binding.tracker, "The project bindings could not be read."),
++          ),
++        )).get(input.projectId);
++      if (current?.tracker === binding.tracker && current.scope === binding.scope) {
++        binding = {
++          ...binding,
++          ...(binding.defaultListId === undefined && current.defaultListId !== undefined
++            ? { defaultListId: current.defaultListId }
++            : {}),
++          ...(binding.closedListIds === undefined && current.closedListIds !== undefined
++            ? { closedListIds: current.closedListIds }
++            : {}),
++        };
++      }
+     }
+     // Unbinding names no tracker; the first registered one carries any report.
+-    const tracker = input.binding?.tracker ?? anyTracker;
++    const tracker = binding?.tracker ?? anyTracker;
+     const updatedAt = DateTime.formatIso(yield* DateTime.now);
+     yield* bindings
+-      .set({ projectId: input.projectId, binding: input.binding, updatedAt })
++      .set({ projectId: input.projectId, binding, updatedAt })
+       .pipe(Effect.mapError(secretFailure(tracker, "The project binding could not be saved.")));
+   }, accountLock.withPermits(1));
+ 
+-  return IssueTrackerConnections.of({ list, connect, bindProject });
++  const provisionScope: IssueTrackerConnections["Service"]["provisionScope"] = Effect.fn(
++    "IssueTrackerConnections.provisionScope",
++  )(function* (input) {
++    const api = yield* requireTracker(input.tracker);
++    if (api.provisionScope === undefined || api.standalone.provisioning !== true) {
++      return yield* new IssueTrackerConnectionError({
++        tracker: input.tracker,
++        reason: "failed",
++        detail: `${api.standalone.displayName} cannot create its own board.`,
++      });
++    }
++    yield* requireAccount(api.kind, input.accountId);
++    const provisioned = yield* Effect.provideService(
++      api.provisionScope({ name: input.name }),
++      IssueTrackerHost.IssueTrackerAccount,
++      input.accountId ?? null,
++    ).pipe(
++      Effect.mapError(
++        (error) =>
++          new IssueTrackerConnectionError({
++            tracker: input.tracker,
++            reason: "failed",
++            detail: IssueService.trackerDetail(error),
++            cause: error,
++          }),
++      ),
++    );
++    yield* bindings
++      .set({
++        projectId: input.projectId,
++        binding: {
++          tracker: input.tracker,
++          ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
++          scope: provisioned.scope,
++          ...(provisioned.defaultListId === undefined
++            ? {}
++            : { defaultListId: provisioned.defaultListId }),
++          ...(provisioned.closedListIds === undefined
++            ? {}
++            : { closedListIds: provisioned.closedListIds }),
++        },
++        updatedAt: DateTime.formatIso(yield* DateTime.now),
++      })
++      .pipe(
++        Effect.mapError(secretFailure(input.tracker, "The project binding could not be saved.")),
++      );
++    return {
++      scope: provisioned.scope,
++      ...(provisioned.defaultListId === undefined
++        ? {}
++        : { defaultListId: provisioned.defaultListId }),
++      ...(provisioned.closedListIds === undefined
++        ? {}
++        : { closedListIds: provisioned.closedListIds }),
++    };
++  }, accountLock.withPermits(1));
++
++  return IssueTrackerConnections.of({ list, connect, bindProject, provisionScope });
+ });
+ 
+ export const layer = Layer.effect(IssueTrackerConnections, make);
+diff --git a/apps/server/src/issue/IssueTrackerRegistry.ts b/apps/server/src/issue/IssueTrackerRegistry.ts
+index 6a0fad609a..f06c741247 100644
+--- a/apps/server/src/issue/IssueTrackerRegistry.ts
++++ b/apps/server/src/issue/IssueTrackerRegistry.ts
+@@ -41,6 +41,7 @@ export function fromTrackers(
+ const STANDALONE_TRACKERS = new Map([
+   [IssueTrackerKind.make("linear"), () => import("@t3tools/issue-tracker-linear/server/driver")],
+   [IssueTrackerKind.make("jira"), () => import("@t3tools/issue-tracker-jira/server/driver")],
++  [IssueTrackerKind.make("trello"), () => import("@t3tools/issue-tracker-trello/server/driver")],
+ ]);
+ 
+ const make = Effect.gen(function* () {
+diff --git a/apps/server/src/observability/RpcInstrumentation.ts b/apps/server/src/observability/RpcInstrumentation.ts
+index 8158f5e96f..a1c50fab8a 100644
+--- a/apps/server/src/observability/RpcInstrumentation.ts
++++ b/apps/server/src/observability/RpcInstrumentation.ts
+@@ -189,6 +189,7 @@ const RPC_AGGREGATES = {
+   [WS_METHODS.issueTrackersList]: "issues",
+   [WS_METHODS.issueTrackersConnect]: "issues",
+   [WS_METHODS.issueTrackersBindProject]: "issues",
++  [WS_METHODS.issueTrackersProvision]: "issues",
+   [WS_METHODS.sourceControlLookupRepository]: "source-control",
+   [WS_METHODS.sourceControlCloneRepository]: "source-control",
+   [WS_METHODS.sourceControlPublishRepository]: "source-control",
+diff --git a/apps/server/src/persistence/IssueTrackerBindings.ts b/apps/server/src/persistence/IssueTrackerBindings.ts
+index c01fdb6c79..c7868b4d09 100644
+--- a/apps/server/src/persistence/IssueTrackerBindings.ts
++++ b/apps/server/src/persistence/IssueTrackerBindings.ts
+@@ -23,6 +23,8 @@ const BindingRow = Schema.Struct({
+   accountId: Schema.NullOr(IssueTrackerAccountId),
+   scope: Schema.String,
+   additionalScopes: Schema.fromJsonString(Schema.Array(Schema.String)),
++  defaultListId: Schema.NullOr(Schema.String),
++  closedListIds: Schema.fromJsonString(Schema.Array(Schema.String)),
+ });
+ 
+ const AccountRow = Schema.Struct({
+@@ -76,6 +78,7 @@ export class IssueTrackerBindingsRepository extends Context.Service<
+ >()("t3/persistence/IssueTrackerBindings/IssueTrackerBindingsRepository") {}
+ 
+ const encodeAdditionalScopes = Schema.encodeEffect(BindingRow.fields.additionalScopes);
++const encodeClosedListIds = Schema.encodeEffect(BindingRow.fields.closedListIds);
+ 
+ function toSqlOrDecodeError(sqlOperation: string, decodeOperation: string) {
+   return (cause: unknown): IssueTrackerBindingsRepositoryError =>
+@@ -89,7 +92,8 @@ const make = Effect.gen(function* () {
+ 
+   const select = sql`
+     SELECT project_id AS "projectId", tracker AS "tracker", account_id AS "accountId",
+-      scope AS "scope", additional_scopes AS "additionalScopes"
++      scope AS "scope", additional_scopes AS "additionalScopes",
++      default_list_id AS "defaultListId", closed_list_ids AS "closedListIds"
+     FROM issue_tracker_bindings
+   `;
+   const listRows = SqlSchema.findAll({
+@@ -117,13 +121,22 @@ const make = Effect.gen(function* () {
+           (rows) =>
+             new Map(
+               rows.map(
+-                ({ projectId, accountId, additionalScopes, ...binding }) =>
++                ({
++                  projectId,
++                  accountId,
++                  additionalScopes,
++                  defaultListId,
++                  closedListIds,
++                  ...binding
++                }) =>
+                   [
+                     projectId,
+                     {
+                       ...binding,
+                       ...(accountId === null ? {} : { accountId }),
+                       ...(additionalScopes.length === 0 ? {} : { additionalScopes }),
++                      ...(defaultListId === null ? {} : { defaultListId }),
++                      ...(closedListIds.length === 0 ? {} : { closedListIds }),
+                     },
+                   ] as const,
+               ),
+@@ -141,15 +154,18 @@ const make = Effect.gen(function* () {
+         const additionalScopes = yield* encodeAdditionalScopes(
+           input.binding.additionalScopes ?? [],
+         );
++        const closedListIds = yield* encodeClosedListIds(input.binding.closedListIds ?? []);
+         yield* sql`
+-              INSERT INTO issue_tracker_bindings (project_id, tracker, account_id, scope, additional_scopes, updated_at)
++              INSERT INTO issue_tracker_bindings (project_id, tracker, account_id, scope, additional_scopes, default_list_id, closed_list_ids, updated_at)
+               VALUES (
+                 ${input.projectId}, ${input.binding.tracker}, ${input.binding.accountId ?? null},
+-                ${input.binding.scope}, ${additionalScopes}, ${input.updatedAt}
++                ${input.binding.scope}, ${additionalScopes}, ${input.binding.defaultListId ?? null},
++                ${closedListIds}, ${input.updatedAt}
+               )
+               ON CONFLICT (project_id)
+               DO UPDATE SET tracker = excluded.tracker, account_id = excluded.account_id,
+                 scope = excluded.scope, additional_scopes = excluded.additional_scopes,
++                default_list_id = excluded.default_list_id, closed_list_ids = excluded.closed_list_ids,
+                 updated_at = excluded.updated_at
+             `;
+       },
+diff --git a/apps/server/src/persistence/Migrations.ts b/apps/server/src/persistence/Migrations.ts
+index 10a929a13d..3a751c71d3 100644
+--- a/apps/server/src/persistence/Migrations.ts
++++ b/apps/server/src/persistence/Migrations.ts
+@@ -145,6 +145,7 @@ import Migration0131 from "./Migrations/131_WorkflowRunResultPreviews.ts";
+ import Migration0132 from "./Migrations/132_DropCommandReceiptSequenceIndex.ts";
+ import Migration0133 from "./Migrations/133_StripStoredToolOutputImageBytes.ts";
+ import Migration0134 from "./Migrations/134_RefreshLinkLabelSearchText.ts";
++import Migration0135 from "./Migrations/135_IssueTrackerBindingLists.ts";
+ 
+ const migrationEntries = [
+   [1, "OrchestrationEvents", Migration0001],
+@@ -282,6 +283,7 @@ const migrationEntries = [
+   [132, "DropCommandReceiptSequenceIndex", Migration0132],
+   [133, "StripStoredToolOutputImageBytes", Migration0133],
+   [134, "RefreshLinkLabelSearchText", Migration0134],
++  [135, "IssueTrackerBindingLists", Migration0135],
+ ] as const;
+ 
+ export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
+diff --git a/apps/server/src/persistence/Migrations/135_IssueTrackerBindingLists.test.ts b/apps/server/src/persistence/Migrations/135_IssueTrackerBindingLists.test.ts
+new file mode 100644
+index 0000000000..ab6542d0f9
+--- /dev/null
++++ b/apps/server/src/persistence/Migrations/135_IssueTrackerBindingLists.test.ts
+@@ -0,0 +1,34 @@
++import { assert, it } from "@effect/vitest";
++import { IssueTrackerKind, ProjectId } from "@t3tools/contracts";
++import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
++import * as Effect from "effect/Effect";
++import * as SqlClient from "effect/sql/SqlClient";
++
++import * as IssueTrackerBindings from "../IssueTrackerBindings.ts";
++import { runMigrations } from "../Migrations.ts";
++
++it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("135_IssueTrackerBindingLists", (it) => {
++  it.effect("keeps a binding without list hints and saves and clears them", () =>
++    Effect.gen(function* () {
++      const sql = yield* SqlClient.SqlClient;
++      yield* runMigrations({ toMigrationInclusive: 134 });
++      yield* sql`
++          INSERT INTO issue_tracker_bindings (project_id, tracker, scope, updated_at)
++          VALUES ('web', 'trello', 'board_1', '2026-12-10')
++        `;
++      yield* runMigrations();
++      const bindings = yield* IssueTrackerBindings.IssueTrackerBindingsRepository.pipe(
++        Effect.provide(IssueTrackerBindings.layer),
++      );
++      const projectId = ProjectId.make("web");
++      const binding = { tracker: IssueTrackerKind.make("trello"), scope: "board_1" };
++      const read = () => bindings.list(projectId).pipe(Effect.map((rows) => rows.get(projectId)));
++      assert.deepStrictEqual(yield* read(), binding);
++      const hinted = { ...binding, defaultListId: "list_todo", closedListIds: ["list_done"] };
++      yield* bindings.set({ projectId, binding: hinted, updatedAt: "2026-12-10" });
++      assert.deepStrictEqual(yield* read(), hinted);
++      yield* bindings.set({ projectId, binding, updatedAt: "2026-12-10" });
++      assert.deepStrictEqual(yield* read(), binding);
++    }),
++  );
++});
+diff --git a/apps/server/src/persistence/Migrations/135_IssueTrackerBindingLists.ts b/apps/server/src/persistence/Migrations/135_IssueTrackerBindingLists.ts
+new file mode 100644
+index 0000000000..fab2c93f61
+--- /dev/null
++++ b/apps/server/src/persistence/Migrations/135_IssueTrackerBindingLists.ts
+@@ -0,0 +1,15 @@
++import * as Effect from "effect/Effect";
++import * as SqlClient from "effect/sql/SqlClient";
++
++export default Effect.gen(function* () {
++  const sql = yield* SqlClient.SqlClient;
++
++  // Tracker list hints a binding may carry beside its scopes (Trello today): the list new
++  // cards are created in, and lists T3 reports as closed while Trello keeps them open.
++  yield* sql`
++    ALTER TABLE issue_tracker_bindings ADD COLUMN default_list_id TEXT
++  `;
++  yield* sql`
++    ALTER TABLE issue_tracker_bindings ADD COLUMN closed_list_ids TEXT NOT NULL DEFAULT '[]'
++  `;
++});
+diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
+index 4db8eda431..177aac5458 100644
+--- a/apps/server/src/ws.ts
++++ b/apps/server/src/ws.ts
+@@ -2691,6 +2691,7 @@ export const layerWsRpc = (
+         [WS_METHODS.issueTrackersList]: () => issueTrackers.list,
+         [WS_METHODS.issueTrackersConnect]: (input) => issueTrackers.connect(input),
+         [WS_METHODS.issueTrackersBindProject]: (input) => issueTrackers.bindProject(input),
++        [WS_METHODS.issueTrackersProvision]: (input) => issueTrackers.provisionScope(input),
+         [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
+           Effect.annotateCurrentSpan({
+             "orchestration_v2.command_id": command.commandId,
+diff --git a/apps/web/src/components/Icons.tsx b/apps/web/src/components/Icons.tsx
+index 7bc1e26299..37ca7129e6 100644
+--- a/apps/web/src/components/Icons.tsx
++++ b/apps/web/src/components/Icons.tsx
+@@ -140,6 +140,15 @@ export const JiraIcon: Icon = (props) => (
+   </svg>
+ );
+ 
++export const TrelloIcon: Icon = (props) => (
++  <svg {...props} viewBox="0 0 24 24" fill="none">
++    <path
++      fill="currentColor"
++      d="M4 2h16a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2ZM6 5a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1H6ZM14 5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-4Z"
++    />
++  </svg>
++);
++
+ export const CursorIcon: Icon = ({ className, ...props }) => (
+   <svg
+     {...props}
+diff --git a/apps/web/src/components/issue/issuePresentation.tsx b/apps/web/src/components/issue/issuePresentation.tsx
+index 50326153b6..f16ae881aa 100644
+--- a/apps/web/src/components/issue/issuePresentation.tsx
++++ b/apps/web/src/components/issue/issuePresentation.tsx
+@@ -3,7 +3,7 @@ import { sourceControlClients } from "@t3tools/client-runtime/source-control-cli
+ import { CircleCheckIcon, CircleDotIcon, CircleSlashIcon, TicketIcon } from "lucide-react";
+ 
+ import { cn } from "~/lib/utils";
+-import { JiraIcon, LinearIcon, type Icon } from "~/components/Icons";
++import { JiraIcon, LinearIcon, TrelloIcon, type Icon } from "~/components/Icons";
+ import { getSourceControlPresentationForKind } from "~/sourceControlPresentation";
+ 
+ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+@@ -15,6 +15,7 @@ export const IssueGlyph = { issue: CircleDotIcon } as const;
+ const STANDALONE_TRACKERS: Partial<Record<string, { providerName: string; Icon: Icon }>> = {
+   linear: { providerName: "Linear", Icon: LinearIcon },
+   jira: { providerName: "Jira", Icon: JiraIcon },
++  trello: { providerName: "Trello", Icon: TrelloIcon },
+ };
+ 
+ /** A git host's tracker wears the host's own icon and name; a standalone tracker wears its kind. */
+diff --git a/apps/web/src/components/settings/IssueTrackerSettings.tsx b/apps/web/src/components/settings/IssueTrackerSettings.tsx
+index 451f814a9c..deb9bf86ff 100644
+--- a/apps/web/src/components/settings/IssueTrackerSettings.tsx
++++ b/apps/web/src/components/settings/IssueTrackerSettings.tsx
+@@ -24,7 +24,7 @@ import { useEnvironmentQuery } from "../../state/query";
+ import { issueTrackerEnvironment } from "../../state/issueTrackers";
+ import { useProjects, useServerConfigs } from "../../state/entities";
+ import { useAtomCommand } from "../../state/use-atom-command";
+-import { JiraIcon, LinearIcon } from "../Icons";
++import { JiraIcon, LinearIcon, TrelloIcon } from "../Icons";
+ import { cn } from "~/lib/utils";
+ 
+ import { Badge } from "../ui/badge";
+@@ -44,6 +44,7 @@ type TrackerIcon = ElementType<{ className?: string }>;
+ const TRACKER_ICONS: Partial<Record<string, TrackerIcon>> = {
+   jira: JiraIcon,
+   linear: LinearIcon,
++  trello: TrelloIcon,
+ };
+ 
+ /**
+@@ -332,14 +333,44 @@ function ProjectBindings({
+   const bind = useAtomCommand(issueTrackerEnvironment.bindProject, {
+     label: `bind project to ${tracker.displayName}`,
+   });
++  const provision = useAtomCommand(issueTrackerEnvironment.provisionScope, {
++    label: `create ${tracker.scopeNoun} for ${tracker.displayName}`,
++  });
+   const [picks, setPicks] = useState<Partial<Record<ProjectId, ReadonlyArray<string>>>>({});
+   const [saving, setSaving] = useState(false);
++  const [creating, setCreating] = useState<ProjectId | null>(null);
++  const [failure, setFailure] = useState<string | null>(null);
+   const held = Object.values(picks).some((scopes) => scopes !== undefined);
+   if (held && !saving && !refreshing && !refreshFailed) setPicks({});
+   const busy = saving || (held && refreshing);
+   const bound = (projectId: ProjectId) =>
+     picks[projectId] ?? boundIssueTrackerScopes(tracker, bindings[projectId]);
+-  if (projects.length === 0 || !hasIssueTrackerTeams(tracker, bindings)) return null;
++  if (
++    projects.length === 0 ||
++    (!hasIssueTrackerTeams(tracker, bindings) && tracker.provisioning !== true)
++  )
++    return null;
++
++  const createBoard = async (project: { readonly id: ProjectId; readonly title: string }) => {
++    if (busy || creating !== null) return;
++    setCreating(project.id);
++    setFailure(null);
++    const result = await provision({
++      environmentId,
++      input: {
++        tracker: tracker.tracker,
++        ...(tracker.accountId === undefined ? {} : { accountId: tracker.accountId }),
++        projectId: project.id,
++        name: project.title,
++      },
++    });
++    setCreating(null);
++    if (result._tag !== "Success") {
++      setFailure(
++        issueTrackerConnectFailure(squashAtomCommandFailure(result)) ?? gt`The request failed.`,
++      );
++    }
++  };
+ 
+   const change = async (projectId: ProjectId, scopes: ReadonlyArray<string>) => {
+     if (busy) return;
+@@ -373,48 +404,65 @@ function ProjectBindings({
+             key={project.id}
+             title={project.title}
+             control={
+-              <Select
+-                multiple
+-                value={[...value]}
+-                disabled={busy}
+-                onValueChange={(next) => void change(project.id, next)}
+-              >
+-                <SelectTrigger
+-                  aria-label={gt`${{ tracker: tracker.displayName }} ${{ scope: tracker.scopeNoun }} for ${{ project: project.title }}`}
+-                  className="w-full @min-[32rem]/settings-row:w-56"
+-                  size="sm"
++              <div className="flex w-full flex-col gap-2 @min-[32rem]/settings-row:w-56">
++                <Select
++                  multiple
++                  value={[...value]}
++                  disabled={busy || creating !== null}
++                  onValueChange={(next) => void change(project.id, next)}
+                 >
+-                  <SelectValue>
+-                    {value.length === 0
+-                      ? gt`Not bound`
+-                      : value
+-                          .map(
+-                            (key) => tracker.scopes.find((scope) => scope.key === key)?.name ?? key,
+-                          )
+-                          .join(", ")}
+-                  </SelectValue>
+-                </SelectTrigger>
+-                <SelectPopup>
+-                  {options.map((scope) => (
+-                    <SelectItem
+-                      key={scope.key}
+-                      value={scope.key}
+-                      disabled={!scope.addable}
+-                      // The checkbox marks each pick; Base UI's shading of selected rows reads as a cursor.
+-                      data-selected={undefined}
+-                    >
+-                      <span className="flex items-center gap-2">
+-                        <CheckboxMark checked={value.includes(scope.key)} />
+-                        {scope.name} ({scope.key})
+-                      </span>
+-                    </SelectItem>
+-                  ))}
+-                </SelectPopup>
+-              </Select>
++                  <SelectTrigger
++                    aria-label={gt`${{ tracker: tracker.displayName }} ${{ scope: tracker.scopeNoun }} for ${{ project: project.title }}`}
++                    className="w-full"
++                    size="sm"
++                  >
++                    <SelectValue>
++                      {value.length === 0
++                        ? gt`Not bound`
++                        : value
++                            .map(
++                              (key) =>
++                                tracker.scopes.find((scope) => scope.key === key)?.name ?? key,
++                            )
++                            .join(", ")}
++                    </SelectValue>
++                  </SelectTrigger>
++                  <SelectPopup>
++                    {options.map((scope) => (
++                      <SelectItem
++                        key={scope.key}
++                        value={scope.key}
++                        disabled={!scope.addable}
++                        // The checkbox marks each pick; Base UI's shading of selected rows reads as a cursor.
++                        data-selected={undefined}
++                      >
++                        <span className="flex items-center gap-2">
++                          <CheckboxMark checked={value.includes(scope.key)} />
++                          {scope.name} ({scope.key})
++                        </span>
++                      </SelectItem>
++                    ))}
++                  </SelectPopup>
++                </Select>
++                {tracker.provisioning === true ? (
++                  <Button
++                    type="button"
++                    size="xs"
++                    variant="outline"
++                    disabled={busy || creating !== null}
++                    onClick={() => void createBoard(project)}
++                  >
++                    {creating === project.id
++                      ? gt`Creating…`
++                      : gt`Create ${{ scope: tracker.scopeNoun }}`}
++                  </Button>
++                ) : null}
++              </div>
+             }
+           />
+         );
+       })}
++      {failure ? <p className="px-3 pb-3 text-xs text-destructive sm:px-4">{failure}</p> : null}
+     </>
+   );
+ }
+diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
+index 272dea3fe7..b950b95ea7 100644
+--- a/apps/web/src/i18n/translations/de.json
++++ b/apps/web/src/i18n/translations/de.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "58340a699c9ec941": "Nebenchat",
+   "80b5e637e4e2b99b": "Kommentare müssen an einer Zeile innerhalb des Diffs verankert sein.",
+   "ee478f4526b4ca8f": "Thread",
+diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
+index 45e9944257..2b36214d09 100644
+--- a/apps/web/src/i18n/translations/en.json
++++ b/apps/web/src/i18n/translations/en.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "58340a699c9ec941": "Side chat",
+   "80b5e637e4e2b99b": "Comments must be anchored to a line within the diff.",
+   "ee478f4526b4ca8f": "Thread",
+diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
+index 62b1ed93f9..7a21b1e602 100644
+--- a/apps/web/src/i18n/translations/es.json
++++ b/apps/web/src/i18n/translations/es.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "58340a699c9ec941": "Chat lateral",
+   "80b5e637e4e2b99b": "Los comentarios deben estar vinculados a una línea dentro del diff.",
+   "ee478f4526b4ca8f": "Hilo",
+diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
+index 36888c5882..86d4c47c1c 100644
+--- a/apps/web/src/i18n/translations/fr.json
++++ b/apps/web/src/i18n/translations/fr.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "58340a699c9ec941": "Discussion annexe",
+   "80b5e637e4e2b99b": "Les commentaires doivent être rattachés à une ligne du diff.",
+   "ee478f4526b4ca8f": "Fil",
+diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
+index 9a68160940..925dee80b8 100644
+--- a/apps/web/src/i18n/translations/ja.json
++++ b/apps/web/src/i18n/translations/ja.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "58340a699c9ec941": "サイドチャット",
+   "80b5e637e4e2b99b": "コメントは差分内の行に紐付ける必要があります。",
+   "ee478f4526b4ca8f": "スレッド",
+diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
+index 99cc923d00..8a04598430 100644
+--- a/apps/web/src/i18n/translations/ko.json
++++ b/apps/web/src/i18n/translations/ko.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "58340a699c9ec941": "사이드 채팅",
+   "80b5e637e4e2b99b": "댓글은 diff 내의 줄에 연결해야 합니다.",
+   "ee478f4526b4ca8f": "스레드",
+diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
+index 579fab5a6a..41dd1b51bd 100644
+--- a/apps/web/src/i18n/translations/pl.json
++++ b/apps/web/src/i18n/translations/pl.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "58340a699c9ec941": "Czat boczny",
+   "80b5e637e4e2b99b": "Komentarze muszą być przypisane do wiersza w diffie.",
+   "ee478f4526b4ca8f": "Wątek",
+diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
+index 0f2afc5b6c..94bb4901a2 100644
+--- a/apps/web/src/i18n/translations/pt-BR.json
++++ b/apps/web/src/i18n/translations/pt-BR.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "58340a699c9ec941": "Chat paralelo",
+   "80b5e637e4e2b99b": "Os comentários devem estar vinculados a uma linha dentro do diff.",
+   "ee478f4526b4ca8f": "Thread",
+diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
+index 9939a6951d..b86c427072 100644
+--- a/apps/web/src/i18n/translations/ru.json
++++ b/apps/web/src/i18n/translations/ru.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "58340a699c9ec941": "Боковой чат",
+   "80b5e637e4e2b99b": "Комментарии должны быть привязаны к строке внутри diff.",
+   "ee478f4526b4ca8f": "Тред",
+diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
+index e8260a00f6..e93cfeb707 100644
+--- a/apps/web/src/i18n/translations/sv.json
++++ b/apps/web/src/i18n/translations/sv.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "58340a699c9ec941": "Sidochatt",
+   "80b5e637e4e2b99b": "Kommentarer måste förankras på en rad i diffen.",
+   "ee478f4526b4ca8f": "Tråd",
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index d738d10cf8..faacf49c24 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "58340a699c9ec941": "侧聊",
+   "80b5e637e4e2b99b": "评论必须锚定到差异中的某一行。",
+   "ee478f4526b4ca8f": "会话",
+diff --git a/docs/README.md b/docs/README.md
+index d6b04ebe03..08496ce6d7 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -70,3 +70,4 @@ anything.
+ - [03 · Release](./operations/03_release.md)
+ - [04 · Observability](./operations/04_observability.md)
+ - [05 · Relay observability](./operations/05_relay-observability.md)
++- [06 · Trello tracker smoke test](./operations/06_trello-smoke-test.md)
+diff --git a/docs/operations/06_trello-smoke-test.md b/docs/operations/06_trello-smoke-test.md
+new file mode 100644
+index 0000000000..633ed08437
+--- /dev/null
++++ b/docs/operations/06_trello-smoke-test.md
+@@ -0,0 +1,60 @@
++# Trello tracker smoke test
++
++Manual end-to-end check of the Trello standalone tracker against a
++**throwaway board**. Never run this against a board you care about: the
++checklist creates, edits, moves, and archives cards, then closes the board.
++
++Automated coverage lives in
++`packages/issue-tracker-trello/src/server/*.test.ts` (mocked HTTP, no live
++Trello in CI). This runbook covers the live API surface that mocks cannot:
++auth acceptance, board/list provisioning order, and write read-back.
++
++## Prerequisites
++
++- A Trello account whose API key + token are at hand
++  ([app-key page](https://trello.com/app-key)).
++- A T3 server (dev or the Podman sandbox) with no Trello credential connected
++  yet, or the willingness to disconnect the existing one.
++- A scratch T3 project to bind.
++
++## Checklist
++
++1. **Bad credential refused.** In **Settings → Source control & issues →
++   Issue trackers**, connect Trello with a bogus token. Expect the connect to
++   fail with “Trello rejected the API key or token” and nothing stored.
++2. **Connect.** Enter the API key field and token. Expect the account name,
++   workspace `trello.com`, and your open boards listed as scopes.
++3. **Provision.** On the scratch project, use **Create board**. Expect a new
++   board named after the project with lists left-to-right: Backlog, Todo,
++   In Progress, Done, Canceled — all open in Trello.
++4. **List.** Open the project's issues: empty, no errors.
++5. **Create.** File an issue with a body. Expect it in Todo (the created
++   board's default list) with a `#1`-style display key.
++6. **Open.** The detail shows the body, states
++   `Backlog, Todo, In Progress, Done, Canceled, Archived`, and the signed-in
++   viewer.
++7. **Comment.** Post a comment; it appears at the top (newest first).
++8. **Edit.** Rename, change the body, set a label that exists on the board
++   and an assignee who is a board member. Unknown labels and non-members are
++   refused by name. Clearing labels/members with empty sets works.
++9. **Candidates.** The label/member pickers offer the board's named labels
++   (color-only labels excluded) and members.
++10. **Move.** Move the card to In Progress, then Done — Done reads closed in
++    T3 while the list stays visible in Trello. Move it to Archived (closed,
++    with a closed-at time), then back to Todo (open again, closed-at
++    cleared). An unknown state name is refused with the available states.
++11. **Disconnect last.** Disconnecting Trello removes the credential and
++    unbinds the project.
++
++## Teardown
++
++Unbind the project, then close (and delete, if your Trello tier allows) the
++smoke board in Trello. Closed boards stay readable but refuse every write
++with `409 Closed boards cannot be edited` — that refusal surfacing verbatim
++on a write is itself a pass condition worth seeing once.
++
++## Known v1 limits (see user docs)
++
++No due dates, checklists, attachments, reactions, templates, events, or
++internal comments; card authors are not reported; a pasted card URL resolves
++read-only until its board can be resolved from the card.
+diff --git a/docs/user/source-control.md b/docs/user/source-control.md
+index de5d660b5c..2316139e8b 100644
+--- a/docs/user/source-control.md
++++ b/docs/user/source-control.md
+@@ -1,6 +1,6 @@
+ # Source control
+ 
+-T3 Code integrates with GitHub, GitLab, Forgejo, Gitea, Bitbucket, Azure DevOps, GitCafe, Cursor Origin, Linear, and Jira Cloud to clone/publish repos, review and merge pull requests, manage issues, and watch CI.
++T3 Code integrates with GitHub, GitLab, Forgejo, Gitea, Bitbucket, Azure DevOps, GitCafe, Cursor Origin, Linear, Jira Cloud, and Trello to clone/publish repos, review and merge pull requests, manage issues, and watch CI.
+ 
+ ## Connect an account
+ 
+@@ -80,10 +80,11 @@ The Pull requests page displays stack layer positions and navigation:
+ 
+ ## Issues
+ 
+-Open **Issues** from the sidebar utility row or **Open issues** in the command palette to browse, filter, search, save views, comment, edit, and transition issues across GitHub, GitLab, Azure DevOps, Forgejo, Linear, and Jira Cloud.
++Open **Issues** from the sidebar utility row or **Open issues** in the command palette to browse, filter, search, save views, comment, edit, and transition issues across GitHub, GitLab, Azure DevOps, Forgejo, Linear, Jira Cloud, and Trello.
+ 
+ - **Linear**: Connect an API key in **Settings → Source control & issues** and bind one or more teams per project (supports multiple Linear accounts). Agents file new issues in the first bound team unless another is named. An issue linked by its full URL needs no binding: any thread, No project threads included, can open and change an issue from a connected workspace, as far as your Linear account allows.
+ - **Jira Cloud**: Connect your site (`yourteam.atlassian.net`), account email, and an [API token](https://id.atlassian.com/manage-profile/security/api-tokens) in **Settings → Source control & issues**, then bind Jira projects (supports multiple Jira sites and accounts). Issues move along their workflow's transitions; reactions and linked pull requests are not available, and new issues are filed as a Task. On a Jira Service Management issue, a comment is an **Internal note** the customer never sees unless you switch it to **Reply to customer** before sending.
++- **Trello**: Connect your [API key and token](https://trello.com/app-key) in **Settings → Source control & issues**, then bind a board to each project — or use **Create board** there to let T3 make one with Backlog, Todo, In Progress, Done, and Canceled lists. A board's lists are its issue states: a card in a closed list counts as closed, and so does an archived card; there is no guessing a Done column from its name (on a board T3 created, Done and Canceled count as closed in T3 while staying visible in Trello). New cards go to the board's default list — Todo on a created board, or on your own boards the Backlog list if there is one, then To Do/Todo, then the first open list. Labels must already exist on the board. Moving an archived card to a list unarchives it. Due dates, checklists, attachments, reactions, templates, and internal notes are not available through T3 yet, and Trello's low API rate limits can return a retryable 429. A pasted Trello card link opens read-only for now, because the link alone does not name its board.
+ - **Link to threads**: Click **Link to this thread** on an issue beside a thread (or let agents call `link_issue`) to track it in **Linked items**.
+ - Remote issue writes require the `source-control:write` scope.
+ 
+diff --git a/packages/client-runtime/src/state/issueTrackers.ts b/packages/client-runtime/src/state/issueTrackers.ts
+index b8b7b0fac5..d65ab54cc7 100644
+--- a/packages/client-runtime/src/state/issueTrackers.ts
++++ b/packages/client-runtime/src/state/issueTrackers.ts
+@@ -63,6 +63,15 @@ export function createIssueTrackerEnvironmentAtoms<R, E>(
+       onSettled: (target, registry) =>
+         Effect.sync(() => registry.refresh(refresh(target.environmentId))),
+     }),
++    /** Creates the tracker's own board for a project and binds it, hints included. */
++    provisionScope: createEnvironmentRpcCommand(runtime, {
++      label: "environment-data:issue-trackers:provision-scope",
++      tag: WS_METHODS.issueTrackersProvision,
++      scheduler: commandScheduler,
++      concurrency: serialPerEnvironment,
++      onSettled: (target, registry) =>
++        Effect.sync(() => registry.refresh(refresh(target.environmentId))),
++    }),
+   };
+ }
+ 
+diff --git a/packages/contracts/src/clientRpcPermissions.ts b/packages/contracts/src/clientRpcPermissions.ts
+index ad0e49044f..06726ac204 100644
+--- a/packages/contracts/src/clientRpcPermissions.ts
++++ b/packages/contracts/src/clientRpcPermissions.ts
+@@ -56,6 +56,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
+   // A tracker credential and a project's binding are settings, saved under the same grant.
+   [WS_METHODS.issueTrackersConnect]: AuthSettingsWriteScope,
+   [WS_METHODS.issueTrackersBindProject]: AuthSettingsWriteScope,
++  [WS_METHODS.issueTrackersProvision]: AuthSettingsWriteScope,
+   // Writing a guide runs a model on this environment's providers, which reading one does not.
+   [WS_METHODS.pullRequestsGenerateReviewGuide]: AuthOrchestrationOperateScope,
+   [WS_METHODS.projectsCreateFromThread]: AuthOrchestrationOperateScope,
+diff --git a/packages/contracts/src/issue.ts b/packages/contracts/src/issue.ts
+index 9e60dda657..04983894e4 100644
+--- a/packages/contracts/src/issue.ts
++++ b/packages/contracts/src/issue.ts
+@@ -637,11 +637,19 @@ export const StandaloneIssueTrackerDescriptor = Schema.Struct({
+       ),
+     ),
+   }),
++  /**
++   * The tracker can create its own scope (a Trello board) with template states, which Settings
++   * offers as an explicit create action beside binding an existing scope.
++   */
++  provisioning: Schema.optional(Schema.Boolean),
+ });
+ export type StandaloneIssueTrackerDescriptor = typeof StandaloneIssueTrackerDescriptor.Type;
+ 
+ export const MAX_ISSUE_TRACKER_ADDITIONAL_SCOPES = 250;
+ 
++/** Most lists a binding can declare closed on its tracker's behalf (see `closedListIds`). */
++export const MAX_ISSUE_TRACKER_CLOSED_LISTS = 50;
++
+ /**
+  * Which standalone tracker scopes a project's issues come from, beside its git host's own.
+  * `scope` is where agents file new issues; `additionalScopes` are listed and written too.
+@@ -656,6 +664,20 @@ export const IssueTrackerProjectBinding = Schema.Struct({
+       Schema.isMaxLength(MAX_ISSUE_TRACKER_ADDITIONAL_SCOPES),
+     ),
+   ),
++  /**
++   * Trello only today: the list new cards are created in, when the binding names one.
++   * Bridge-provisioned boards store the list they were created with; absent uses the
++   * tracker's own convention for picking a target list.
++   */
++  defaultListId: Schema.optional(TrimmedNonEmptyString),
++  /**
++   * Trello only today: lists T3 reports as closed even though Trello keeps them open and
++   * visible. A bridge-provisioned board's Done/Canceled lists live here, so closing a list
++   * in Trello (which hides it) is never the way a state becomes closed.
++   */
++  closedListIds: Schema.optionalKey(
++    Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(MAX_ISSUE_TRACKER_CLOSED_LISTS)),
++  ),
+ });
+ export type IssueTrackerProjectBinding = typeof IssueTrackerProjectBinding.Type;
+ 
+@@ -734,6 +756,27 @@ export const IssueTrackerBindProjectInput = Schema.Struct({
+ });
+ export type IssueTrackerBindProjectInput = typeof IssueTrackerBindProjectInput.Type;
+ 
++/** Creates a fresh scope on the tracker (its board, with template states) and binds it to a project. */
++export const IssueTrackerProvisionInput = Schema.Struct({
++  tracker: IssueTrackerKind,
++  /** The account the scope is created and bound under; absent for the tracker's first account. */
++  accountId: Schema.optional(IssueTrackerAccountId),
++  projectId: ProjectId,
++  /** The new scope's name; Settings pre-fills the project's title. */
++  name: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
++});
++export type IssueTrackerProvisionInput = typeof IssueTrackerProvisionInput.Type;
++
++/** The scope a provision created, with the binding hints it was bound with. */
++export const IssueTrackerProvisionResult = Schema.Struct({
++  scope: TrimmedNonEmptyString,
++  defaultListId: Schema.optional(TrimmedNonEmptyString),
++  closedListIds: Schema.optionalKey(
++    Schema.Array(TrimmedNonEmptyString).check(Schema.isMaxLength(MAX_ISSUE_TRACKER_CLOSED_LISTS)),
++  ),
++});
++export type IssueTrackerProvisionResult = typeof IssueTrackerProvisionResult.Type;
++
+ /**
+  * A standalone tracker the connect flow could not reach or that refused the credential, or a
+  * binding that could not be saved.
+diff --git a/packages/contracts/src/rpc.ts b/packages/contracts/src/rpc.ts
+index b8786c6630..10e49e6fbf 100644
+--- a/packages/contracts/src/rpc.ts
++++ b/packages/contracts/src/rpc.ts
+@@ -240,6 +240,8 @@ import {
+   IssueTrackerConnection,
+   IssueTrackerConnectionError,
+   IssueTrackerConnectionList,
++  IssueTrackerProvisionInput,
++  IssueTrackerProvisionResult,
+   IssueUnavailableError,
+   IssueUpdateInput,
+   ThreadIssueKey,
+@@ -758,6 +760,7 @@ export const WS_METHODS = {
+   issueTrackersList: "issueTrackers.list",
+   issueTrackersConnect: "issueTrackers.connect",
+   issueTrackersBindProject: "issueTrackers.bindProject",
++  issueTrackersProvision: "issueTrackers.provisionScope",
+ 
+   sourceControlLookupRepository: "sourceControl.lookupRepository",
+   sourceControlCloneRepository: "sourceControl.cloneRepository",
+@@ -1674,6 +1677,12 @@ const WsIssueTrackersBindProjectRpc = Rpc.make(WS_METHODS.issueTrackersBindProje
+   error: IssueTrackerRpcError,
+ });
+ 
++const WsIssueTrackersProvisionRpc = Rpc.make(WS_METHODS.issueTrackersProvision, {
++  payload: IssueTrackerProvisionInput,
++  success: IssueTrackerProvisionResult,
++  error: IssueTrackerRpcError,
++});
++
+ const WsSourceControlLookupRepositoryRpc = Rpc.make(WS_METHODS.sourceControlLookupRepository, {
+   payload: SourceControlRepositoryLookupInput,
+   success: SourceControlRepositoryInfo,
+@@ -2710,6 +2719,7 @@ export const WsRpcGroup = RpcGroup.make(
+   WsIssueTrackersListRpc,
+   WsIssueTrackersConnectRpc,
+   WsIssueTrackersBindProjectRpc,
++  WsIssueTrackersProvisionRpc,
+   WsGuestShareCreateRpc,
+   WsServerProbeRpc,
+   WsServerGetConfigRpc,
+diff --git a/packages/issue-tracker-trello/package.json b/packages/issue-tracker-trello/package.json
+new file mode 100644
+index 0000000000..fa7a38abf2
+--- /dev/null
++++ b/packages/issue-tracker-trello/package.json
+@@ -0,0 +1,25 @@
++{
++  "name": "@t3tools/issue-tracker-trello",
++  "private": true,
++  "type": "module",
++  "exports": {
++    "./server/driver": {
++      "types": "./src/server/driver.ts",
++      "import": "./src/server/driver.ts"
++    }
++  },
++  "scripts": {
++    "typecheck": "effect-tsgo tsrs --noEmit",
++    "test": "vp test run --config ../../vite.config.ts --dir ."
++  },
++  "dependencies": {
++    "@t3tools/contracts": "workspace:*",
++    "@t3tools/source-control-core": "workspace:*",
++    "effect": "catalog:"
++  },
++  "devDependencies": {
++    "@effect/vitest": "catalog:",
++    "@types/node": "catalog:",
++    "vite-plus": "catalog:"
++  }
++}
+diff --git a/packages/issue-tracker-trello/src/server/TrelloApi.test.ts b/packages/issue-tracker-trello/src/server/TrelloApi.test.ts
+new file mode 100644
+index 0000000000..e9c7e83ac4
+--- /dev/null
++++ b/packages/issue-tracker-trello/src/server/TrelloApi.test.ts
+@@ -0,0 +1,386 @@
++import { describe, expect, it } from "@effect/vitest";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
++import { HttpClient, HttpClientResponse } from "effect/http";
++import type { IssueTrackerCredential } from "@t3tools/source-control-core/server/IssueTracker";
++import * as IssueTrackerHost from "@t3tools/source-control-core/server/IssueTrackerHost";
++
++import * as TrelloApi from "./TrelloApi.ts";
++
++const STORED: IssueTrackerCredential = {
++  token: "tok_stored",
++  fields: { key: "key_stored" },
++};
++
++const MEMBER = {
++  id: "m_julius",
++  username: "julius",
++  fullName: "Julius Marminge",
++  avatarUrl: "https://avatars.test/julius.png",
++};
++const THEO = { id: "m_theo", username: "theo", fullName: "Theo Browne" };
++const LABEL = { id: "label_1", name: "bug", color: "red", idBoard: "board_1" };
++const LIST = { id: "list_1", name: "Doing", closed: false, idBoard: "board_1", pos: 2 };
++const CARD = {
++  id: "card_1",
++  name: "A card",
++  desc: "Body",
++  closed: false,
++  idBoard: "board_1",
++  idList: "list_1",
++  idShort: 7,
++  shortLink: "abcd1234",
++  url: "https://trello.com/c/abcd1234",
++  dateLastActivity: "2026-12-01T10:00:00.000Z",
++  labels: [LABEL],
++  idMembers: [MEMBER.id],
++  badges: { comments: 3 },
++};
++const ACTION = {
++  id: "action_1",
++  type: "commentCard",
++  date: "2026-12-01T11:00:00.000Z",
++  data: { text: "Hi", card: { id: "card_1", name: "A card" } },
++  memberCreator: MEMBER,
++};
++
++interface Seen {
++  readonly method: string;
++  readonly path: string;
++  readonly query: URLSearchParams;
++  readonly authorization: string | undefined;
++}
++
++/** Answers each request by `METHOD /path`, the way Trello would. */
++function fakeTrello(
++  answers: Record<string, (seen: Seen) => Response | unknown>,
++  stored: IssueTrackerCredential | null = STORED,
++) {
++  const requests: Seen[] = [];
++  const http = Layer.succeed(
++    HttpClient.HttpClient,
++    HttpClient.make((request) =>
++      Effect.sync(() => {
++        const url = new URL(request.url);
++        for (const [key, value] of request.urlParams.params) {
++          if (typeof value === "string") url.searchParams.append(key, value);
++        }
++        const seen: Seen = {
++          method: request.method,
++          path: url.pathname,
++          query: url.searchParams,
++          authorization: request.headers.authorization,
++        };
++        requests.push(seen);
++        const answer = answers[`${seen.method} ${seen.path}`];
++        const answered = answer?.(seen);
++        const response =
++          answered instanceof Response
++            ? answered
++            : answer === undefined
++              ? new Response("The requested resource was not found.", { status: 404 })
++              : answered === undefined
++                ? new Response(null, { status: 204 })
++                : Response.json(answered);
++        return HttpClientResponse.fromWeb(request, response);
++      }),
++    ),
++  );
++  const host = Layer.succeed(
++    IssueTrackerHost.IssueTrackerHost,
++    IssueTrackerHost.IssueTrackerHost.of({
++      credentials: { get: () => Effect.succeed(Option.fromNullishOr(stored)) },
++    }),
++  );
++  const api = TrelloApi.make.pipe(Effect.provide(Layer.merge(http, host)));
++  return { api, requests };
++}
++
++describe("TrelloApi", () => {
++  it.effect("signs requests with the stored key and token in a header, never the URL", () =>
++    Effect.gen(function* () {
++      const { api, requests } = fakeTrello({
++        "GET /1/members/me": () => MEMBER,
++        "GET /1/members/me/boards": () => [{ id: "board_1", name: "Work", closed: false }],
++      });
++      const trello = yield* api;
++      expect((yield* trello.member()).username).toBe("julius");
++      expect((yield* trello.boards()).map((board) => board.id)).toEqual(["board_1"]);
++      expect(requests.map((request) => request.authorization)).toEqual([
++        'OAuth oauth_consumer_key="key_stored", oauth_token="tok_stored"',
++        'OAuth oauth_consumer_key="key_stored", oauth_token="tok_stored"',
++      ]);
++      for (const request of requests) {
++        expect(request.query.has("key")).toBe(false);
++        expect(request.query.has("token")).toBe(false);
++      }
++    }),
++  );
++
++  it.effect("vets a new credential without reading the stored one", () =>
++    Effect.gen(function* () {
++      const { api, requests } = fakeTrello({ "GET /1/members/me": () => MEMBER }, null);
++      const trello = yield* api;
++      yield* trello.member({ token: "tok_new", fields: { key: "key_new" } });
++      expect(requests[0]?.authorization).toBe(
++        'OAuth oauth_consumer_key="key_new", oauth_token="tok_new"',
++      );
++    }),
++  );
++
++  it.effect("asks for everything on a board in one read and decodes it", () =>
++    Effect.gen(function* () {
++      const { api } = fakeTrello({
++        "GET /1/boards/board_1": () => ({
++          id: "board_1",
++          name: "Work",
++          closed: false,
++          url: "https://trello.com/b/board_1/work",
++          lists: [LIST, { ...LIST, id: "list_2", name: "Done", closed: true, pos: 3 }],
++          cards: [CARD, { ...CARD, id: "card_2", shortLink: "efgh5678", closed: true }],
++          labels: [LABEL],
++          members: [MEMBER, THEO],
++        }),
++      });
++      const trello = yield* api;
++      const board = yield* trello.board("board_1");
++      expect(board.lists?.map((list) => [list.id, list.closed])).toEqual([
++        ["list_1", false],
++        ["list_2", true],
++      ]);
++      expect(board.cards?.map((card) => [card.shortLink, card.closed])).toEqual([
++        ["abcd1234", false],
++        ["efgh5678", true],
++      ]);
++      expect(board.labels).toEqual([LABEL]);
++      expect(board.members?.map((member) => member.username)).toEqual(["julius", "theo"]);
++    }),
++  );
++
++  it.effect("pages board cards backwards and decodes a card's own read", () =>
++    Effect.gen(function* () {
++      const { api, requests } = fakeTrello({
++        "GET /1/boards/board_1/cards": () => [CARD],
++        "GET /1/boards/board_1/lists": () => [LIST],
++        "GET /1/boards/board_1/labels": () => [LABEL],
++        "GET /1/boards/board_1/members": () => [MEMBER],
++        "GET /1/cards/card_1": () => CARD,
++      });
++      const trello = yield* api;
++      const cards = yield* trello.boardCards("board_1", { limit: 50, before: "card_9" });
++      expect(cards[0]?.badges?.comments).toBe(3);
++      expect((yield* trello.boardLists("board_1"))[0]?.name).toBe("Doing");
++      expect((yield* trello.boardLabels("board_1"))[0]?.id).toBe("label_1");
++      expect((yield* trello.boardMembers("board_1"))[0]?.id).toBe("m_julius");
++      expect((yield* trello.card("card_1")).shortLink).toBe("abcd1234");
++      expect(requests[0]?.query.get("filter")).toBe("all");
++      expect(requests[0]?.query.get("limit")).toBe("50");
++      expect(requests[0]?.query.get("before")).toBe("card_9");
++    }),
++  );
++
++  it.effect("reads a card with its first comment page in one call", () =>
++    Effect.gen(function* () {
++      const { api, requests } = fakeTrello({
++        "GET /1/cards/card_1": () => ({ ...CARD, actions: [ACTION] }),
++      });
++      const trello = yield* api;
++      const card = yield* trello.card("card_1", { filter: "commentCard", limit: 50 });
++      expect(card.actions?.[0]?.data?.text).toBe("Hi");
++      expect(card.actions?.[0]?.memberCreator?.username).toBe("julius");
++      expect(requests[0]?.query.get("actions")).toBe("commentCard");
++      expect(requests[0]?.query.get("actions_limit")).toBe("50");
++      // Without badges/labels/idMembers in the field list Trello omits them and the
++      // comment count, labels and assignees all read as empty.
++      expect(requests[0]?.query.get("fields")).toContain("badges");
++      expect(requests[0]?.query.get("fields")).toContain("labels");
++      expect(requests[0]?.query.get("fields")).toContain("idMembers");
++    }),
++  );
++
++  it.effect("creates a board with no lists and adds lists to it in order", () =>
++    Effect.gen(function* () {
++      const { api, requests } = fakeTrello({
++        "POST /1/boards": () => ({ id: "board_new", name: "T3 Test" }),
++        "POST /1/lists": ({ query }) => ({
++          id: `id_${query.get("name")}`,
++          name: query.get("name"),
++          idBoard: "board_new",
++          pos: 1,
++        }),
++      });
++      const trello = yield* api;
++      const board = yield* trello.createBoard("T3 Test");
++      expect(board.id).toBe("board_new");
++      expect(requests[0]?.query.get("name")).toBe("T3 Test");
++      expect(requests[0]?.query.get("defaultLists")).toBe("false");
++      const list = yield* trello.createList({ boardId: "board_new", name: "Todo", pos: 2048 });
++      expect(list).toMatchObject({ id: "id_Todo", name: "Todo", idBoard: "board_new" });
++      expect(requests[1]?.query.get("idBoard")).toBe("board_new");
++      expect(requests[1]?.query.get("name")).toBe("Todo");
++      expect(requests[1]?.query.get("pos")).toBe("2048");
++    }),
++  );
++
++  it.effect("creates and updates a card with Trello's query parameters", () =>
++    Effect.gen(function* () {
++      const { api, requests } = fakeTrello({
++        "POST /1/cards": () => CARD,
++        "PUT /1/cards/card_1": () => ({ ...CARD, name: "Renamed", closed: false }),
++      });
++      const trello = yield* api;
++      yield* trello.createCard({
++        idList: "list_1",
++        name: "A card",
++        desc: "Body",
++        idLabels: ["label_1", "label_2"],
++        idMembers: ["m_julius"],
++        pos: "top",
++      });
++      expect(requests[0]?.query.get("idList")).toBe("list_1");
++      expect(requests[0]?.query.get("idLabels")).toBe("label_1,label_2");
++      expect(requests[0]?.query.get("idMembers")).toBe("m_julius");
++      expect(requests[0]?.query.get("pos")).toBe("top");
++      const updated = yield* trello.updateCard("card_1", {
++        name: "Renamed",
++        closed: false,
++        idList: "list_2",
++      });
++      expect(updated.name).toBe("Renamed");
++      expect(requests[1]?.query.get("closed")).toBe("false");
++      expect(requests[1]?.query.get("idList")).toBe("list_2");
++    }),
++  );
++
++  it.effect("reads card actions and posts a comment", () =>
++    Effect.gen(function* () {
++      const { api, requests } = fakeTrello({
++        "GET /1/cards/card_1/actions": () => [ACTION],
++        "POST /1/cards/card_1/actions/comments": () => ACTION,
++      });
++      const trello = yield* api;
++      const actions = yield* trello.cardActions("card_1", {
++        filter: "commentCard,updateCard:idList",
++        limit: 100,
++        before: "action_9",
++      });
++      expect(actions[0]?.data?.text).toBe("Hi");
++      expect(requests[0]?.query.get("filter")).toBe("commentCard,updateCard:idList");
++      expect(requests[0]?.query.get("before")).toBe("action_9");
++      expect((yield* trello.addComment("card_1", "Hi")).id).toBe("action_1");
++      expect(requests[1]?.query.get("text")).toBe("Hi");
++    }),
++  );
++
++  it.effect("adds and removes labels and members by path", () =>
++    Effect.gen(function* () {
++      const { api, requests } = fakeTrello({
++        "POST /1/cards/card_1/idLabels": () => ({}),
++        "DELETE /1/cards/card_1/idLabels/label_1": () => ({}),
++        "POST /1/cards/card_1/idMembers": () => ({}),
++        "DELETE /1/cards/card_1/idMembers/m_theo": () => ({}),
++      });
++      const trello = yield* api;
++      yield* trello.addLabel("card_1", "label_1");
++      yield* trello.removeLabel("card_1", "label_1");
++      yield* trello.addMember("card_1", "m_theo");
++      yield* trello.removeMember("card_1", "m_theo");
++      expect(requests.map((request) => `${request.method} ${request.path}`)).toEqual([
++        "POST /1/cards/card_1/idLabels",
++        "DELETE /1/cards/card_1/idLabels/label_1",
++        "POST /1/cards/card_1/idMembers",
++        "DELETE /1/cards/card_1/idMembers/m_theo",
++      ]);
++      expect(requests[0]?.query.get("value")).toBe("label_1");
++      expect(requests[2]?.query.get("value")).toBe("m_theo");
++    }),
++  );
++
++  it.effect("maps Trello's refusals to the tracker's error reasons", () =>
++    Effect.gen(function* () {
++      const cases: ReadonlyArray<{
++        readonly response: Response;
++        readonly reason: string;
++        readonly detail: string;
++      }> = [
++        {
++          response: new Response("invalid key", { status: 401 }),
++          reason: "unauthenticated",
++          detail: "Trello rejected the API key or token.",
++        },
++        {
++          response: new Response("invalid token", { status: 400 }),
++          reason: "unauthenticated",
++          detail: "Trello rejected the API key or token.",
++        },
++        {
++          response: new Response("The requested resource was not found.", { status: 404 }),
++          reason: "not-found",
++          detail: "The requested resource was not found.",
++        },
++        {
++          response: new Response("invalid id", { status: 400 }),
++          reason: "not-found",
++          detail: "invalid id",
++        },
++        {
++          response: new Response("Closed boards cannot be edited.", { status: 409 }),
++          reason: "failed",
++          detail: "Closed boards cannot be edited.",
++        },
++        {
++          response: new Response("server broke", { status: 500 }),
++          reason: "failed",
++          detail: "server broke",
++        },
++      ];
++      for (const expected of cases) {
++        const { api } = fakeTrello({ "GET /1/members/me": () => expected.response });
++        const trello = yield* api;
++        const error = yield* trello.member().pipe(Effect.flip);
++        expect(error.reason).toBe(expected.reason);
++        expect(error.detail).toBe(expected.detail);
++      }
++    }),
++  );
++
++  it.effect("carries a 429's HTTP-date Retry-After into the error", () =>
++    Effect.gen(function* () {
++      // 2030-01-01T00:00:00Z, ahead of any clock the test runs under.
++      const retryAfter = "Tue, 01 Jan 2030 00:00:00 GMT";
++      const { api } = fakeTrello({
++        "GET /1/members/me": () =>
++          new Response('{"message":"Rate limit exceeded","error":"API_TOKEN_LIMIT_EXCEEDED"}', {
++            status: 429,
++            headers: { "retry-after": retryAfter },
++          }),
++      });
++      const trello = yield* api;
++      const error = yield* trello.member().pipe(Effect.flip);
++      expect(error.reason).toBe("rate-limited");
++      expect(error.retryAt).toBe(1_893_456_000_000);
++    }),
++  );
++
++  it.effect("passes Trello's plain-text write refusals through as failures", () =>
++    Effect.gen(function* () {
++      const noList = fakeTrello({
++        "POST /1/cards": () => new Response("invalid value for idList", { status: 400 }),
++      });
++      const noListApi = yield* noList.api;
++      const missingList = yield* noListApi.createCard({ idList: "", name: "X" }).pipe(Effect.flip);
++      expect(missingList.reason).toBe("failed");
++      expect(missingList.detail).toBe("invalid value for idList");
++
++      const notMember = fakeTrello({
++        "POST /1/cards/card_1/idMembers": () =>
++          new Response("member not member of board", { status: 400 }),
++      });
++      const notMemberApi = yield* notMember.api;
++      const outsider = yield* notMemberApi.addMember("card_1", "m_ghost").pipe(Effect.flip);
++      expect(outsider.reason).toBe("failed");
++      expect(outsider.detail).toBe("member not member of board");
++    }),
++  );
++});
+diff --git a/packages/issue-tracker-trello/src/server/TrelloApi.ts b/packages/issue-tracker-trello/src/server/TrelloApi.ts
+new file mode 100644
+index 0000000000..fdf2e3a738
+--- /dev/null
++++ b/packages/issue-tracker-trello/src/server/TrelloApi.ts
+@@ -0,0 +1,542 @@
++/**
++ * Trello's REST API (v1), signed with the API key and token saved in Settings. The key and token
++ * travel in an `Authorization` header so they stay out of URLs and logs, and writes travel as
++ * query parameters the way Trello documents them. Trello writes its refusals as plain text for
++ * people, so they pass through.
++ */
++import * as Cause from "effect/Cause";
++import * as Clock from "effect/Clock";
++import * as Context from "effect/Context";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
++import * as Schema from "effect/Schema";
++import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
++import { IssueTrackerKind } from "@t3tools/contracts";
++import {
++  IssueTrackerError,
++  type IssueTrackerCredential,
++} from "@t3tools/source-control-core/server/IssueTracker";
++import * as IssueTrackerHost from "@t3tools/source-control-core/server/IssueTrackerHost";
++
++export const KIND = IssueTrackerKind.make("trello");
++const BASE_URL = "https://api.trello.com/1";
++const REQUEST_TIMEOUT = "30 seconds";
++
++const Member = Schema.Struct({
++  id: Schema.String,
++  username: Schema.String,
++  fullName: Schema.optional(Schema.NullOr(Schema.String)),
++  avatarUrl: Schema.optional(Schema.NullOr(Schema.String)),
++});
++export type TrelloMember = typeof Member.Type;
++
++const Label = Schema.Struct({
++  id: Schema.String,
++  /** Trello names an uncolored label "", so this is not a non-empty string. */
++  name: Schema.optional(Schema.NullOr(Schema.String)),
++  color: Schema.optional(Schema.NullOr(Schema.String)),
++  idBoard: Schema.optional(Schema.NullOr(Schema.String)),
++});
++export type TrelloLabel = typeof Label.Type;
++
++const List = Schema.Struct({
++  id: Schema.String,
++  name: Schema.String,
++  closed: Schema.optional(Schema.NullOr(Schema.Boolean)),
++  idBoard: Schema.optional(Schema.NullOr(Schema.String)),
++  pos: Schema.optional(Schema.NullOr(Schema.Number)),
++});
++export type TrelloList = typeof List.Type;
++
++const Action = Schema.Struct({
++  id: Schema.String,
++  type: Schema.optional(Schema.NullOr(Schema.String)),
++  date: Schema.optional(Schema.NullOr(Schema.String)),
++  data: Schema.optional(
++    Schema.Struct({
++      text: Schema.optional(Schema.NullOr(Schema.String)),
++      card: Schema.optional(
++        Schema.Struct({ id: Schema.String, name: Schema.optional(Schema.NullOr(Schema.String)) }),
++      ),
++      list: Schema.optional(
++        Schema.Struct({ id: Schema.String, name: Schema.optional(Schema.NullOr(Schema.String)) }),
++      ),
++      listBefore: Schema.optional(
++        Schema.Struct({ id: Schema.String, name: Schema.optional(Schema.NullOr(Schema.String)) }),
++      ),
++      listAfter: Schema.optional(
++        Schema.Struct({ id: Schema.String, name: Schema.optional(Schema.NullOr(Schema.String)) }),
++      ),
++    }),
++  ),
++  memberCreator: Schema.optional(Schema.NullOr(Member)),
++});
++export type TrelloAction = typeof Action.Type;
++
++const Badges = Schema.Struct({
++  comments: Schema.optional(Schema.NullOr(Schema.Number)),
++});
++
++const Card = Schema.Struct({
++  id: Schema.String,
++  name: Schema.String,
++  desc: Schema.optional(Schema.NullOr(Schema.String)),
++  closed: Schema.optional(Schema.NullOr(Schema.Boolean)),
++  idBoard: Schema.String,
++  idList: Schema.String,
++  idShort: Schema.optional(Schema.NullOr(Schema.Number)),
++  shortLink: Schema.String,
++  url: Schema.optional(Schema.NullOr(Schema.String)),
++  dateLastActivity: Schema.optional(Schema.NullOr(Schema.String)),
++  dateClosed: Schema.optional(Schema.NullOr(Schema.String)),
++  pos: Schema.optional(Schema.NullOr(Schema.Number)),
++  labels: Schema.optional(Schema.Array(Label)),
++  idMembers: Schema.optional(Schema.Array(Schema.String)),
++  badges: Schema.optional(Badges),
++  /** Present only when the read asked for actions, as the card detail does. */
++  actions: Schema.optional(Schema.Array(Action)),
++});
++export type TrelloCard = typeof Card.Type;
++
++const Board = Schema.Struct({
++  id: Schema.String,
++  name: Schema.String,
++  desc: Schema.optional(Schema.NullOr(Schema.String)),
++  closed: Schema.optional(Schema.NullOr(Schema.Boolean)),
++  url: Schema.optional(Schema.NullOr(Schema.String)),
++  /** Present on the nested board read, which asks for everything in one call. */
++  lists: Schema.optional(Schema.Array(List)),
++  cards: Schema.optional(Schema.Array(Card)),
++  labels: Schema.optional(Schema.Array(Label)),
++  members: Schema.optional(Schema.Array(Member)),
++});
++export type TrelloBoard = typeof Board.Type;
++
++const ErrorBody = Schema.fromJsonString(
++  Schema.Struct({
++    message: Schema.optional(Schema.NullOr(Schema.String)),
++    error: Schema.optional(Schema.NullOr(Schema.String)),
++  }),
++);
++const decodeErrorBody = Schema.decodeUnknownOption(ErrorBody);
++
++export const fail = (
++  operation: string,
++  reason: IssueTrackerError["reason"],
++  detail: string,
++  extra: { readonly retryAt?: number | undefined; readonly cause?: unknown } = {},
++) =>
++  new IssueTrackerError({
++    tracker: KIND,
++    operation,
++    reason,
++    detail,
++    ...(extra.retryAt === undefined ? {} : { retryAt: extra.retryAt }),
++    ...(extra.cause === undefined ? {} : { cause: extra.cause }),
++  });
++
++interface TrelloCredential {
++  readonly key: string;
++  readonly token: string;
++}
++
++const toCredential = (operation: string, credential: IssueTrackerCredential) => {
++  const key = credential.fields["key"]?.trim() ?? "";
++  const token = credential.token.trim();
++  if (key.length === 0) {
++    return Effect.fail(fail(operation, "unauthenticated", "Enter the Trello API key."));
++  }
++  if (token.length === 0) {
++    return Effect.fail(fail(operation, "unauthenticated", "Enter the Trello API token."));
++  }
++  return Effect.succeed<TrelloCredential>({ key, token });
++};
++
++/** Trello's `Retry-After` is an HTTP date, not a count of seconds. */
++function retryAt(value: string | undefined, now: number): number | undefined {
++  if (value === undefined) return undefined;
++  const at = Date.parse(value);
++  return Number.isNaN(at) ? undefined : Math.max(now, at);
++}
++
++/** A JSON message when the body is JSON, else the plain text Trello wrote. */
++const said = (body: string) =>
++  Option.match(decodeErrorBody(body), {
++    onNone: () => body.trim(),
++    onSome: (error) => error.message?.trim() || error.error?.trim() || body.trim(),
++  });
++
++type Query = Readonly<Record<string, string | number | boolean | undefined>>;
++type Method = "GET" | "POST" | "PUT" | "DELETE";
++
++export interface TrelloCardCreate {
++  readonly idList: string;
++  readonly name: string;
++  readonly desc?: string | undefined;
++  readonly idLabels?: ReadonlyArray<string> | undefined;
++  readonly idMembers?: ReadonlyArray<string> | undefined;
++  readonly pos?: number | "top" | "bottom" | undefined;
++}
++
++export interface TrelloCardUpdate {
++  readonly name?: string | undefined;
++  readonly desc?: string | undefined;
++  readonly closed?: boolean | undefined;
++  readonly idList?: string | undefined;
++  readonly idLabels?: ReadonlyArray<string> | undefined;
++  readonly idMembers?: ReadonlyArray<string> | undefined;
++  readonly pos?: number | "top" | "bottom" | undefined;
++}
++
++const csv = (values: ReadonlyArray<string> | undefined) =>
++  values === undefined ? undefined : values.join(",");
++
++const CARD_FIELDS =
++  "id,name,desc,closed,idBoard,idList,idShort,shortLink,url,dateLastActivity,dateClosed,pos,badges,labels,idMembers";
++
++export class TrelloApi extends Context.Service<
++  TrelloApi,
++  {
++    /** Takes the credential so it can vet a new one before it is stored. */
++    readonly member: (
++      credential?: IssueTrackerCredential,
++    ) => Effect.Effect<TrelloMember, IssueTrackerError>;
++    /** The open boards the credential reaches. */
++    readonly boards: (
++      credential?: IssueTrackerCredential,
++    ) => Effect.Effect<ReadonlyArray<TrelloBoard>, IssueTrackerError>;
++    /** A fresh board with no lists; the caller lays its own states down. */
++    readonly createBoard: (name: string) => Effect.Effect<TrelloBoard, IssueTrackerError>;
++    readonly createList: (input: {
++      readonly boardId: string;
++      readonly name: string;
++      readonly pos?: number;
++    }) => Effect.Effect<TrelloList, IssueTrackerError>;
++    /**
++     * Everything on a board in one read: its lists, every card (archived included), labels and
++     * members. What the tracker reads a bound scope with.
++     */
++    readonly board: (id: string) => Effect.Effect<TrelloBoard, IssueTrackerError>;
++    readonly boardLists: (
++      id: string,
++    ) => Effect.Effect<ReadonlyArray<TrelloList>, IssueTrackerError>;
++    /** Newest position first, as Trello orders them; `before` pages backwards from a card id. */
++    readonly boardCards: (
++      id: string,
++      options?: { readonly limit?: number; readonly before?: string },
++    ) => Effect.Effect<ReadonlyArray<TrelloCard>, IssueTrackerError>;
++    readonly boardLabels: (
++      id: string,
++    ) => Effect.Effect<ReadonlyArray<TrelloLabel>, IssueTrackerError>;
++    readonly boardMembers: (
++      id: string,
++    ) => Effect.Effect<ReadonlyArray<TrelloMember>, IssueTrackerError>;
++    /** A card by its 24-char id or its 8-char shortLink, with one filtered actions page if asked. */
++    readonly card: (
++      id: string,
++      options?: { readonly filter?: string; readonly limit?: number },
++    ) => Effect.Effect<TrelloCard, IssueTrackerError>;
++    readonly createCard: (input: TrelloCardCreate) => Effect.Effect<TrelloCard, IssueTrackerError>;
++    readonly updateCard: (
++      id: string,
++      input: TrelloCardUpdate,
++    ) => Effect.Effect<TrelloCard, IssueTrackerError>;
++    /** Card actions by Trello's filter names, newest first; `before` pages backwards by action id. */
++    readonly cardActions: (
++      id: string,
++      options: { readonly filter: string; readonly limit?: number; readonly before?: string },
++    ) => Effect.Effect<ReadonlyArray<TrelloAction>, IssueTrackerError>;
++    readonly addComment: (
++      id: string,
++      text: string,
++    ) => Effect.Effect<TrelloAction, IssueTrackerError>;
++    readonly addLabel: (cardId: string, labelId: string) => Effect.Effect<void, IssueTrackerError>;
++    readonly removeLabel: (
++      cardId: string,
++      labelId: string,
++    ) => Effect.Effect<void, IssueTrackerError>;
++    readonly addMember: (
++      cardId: string,
++      memberId: string,
++    ) => Effect.Effect<void, IssueTrackerError>;
++    readonly removeMember: (
++      cardId: string,
++      memberId: string,
++    ) => Effect.Effect<void, IssueTrackerError>;
++  }
++>()("@t3tools/issue-tracker-trello/server/TrelloApi") {}
++
++/** Header values cannot carry quotes or line breaks, so neither can reach the header. */
++const headerSafe = (value: string) => value.replaceAll(/["\\\r\n]/gu, "");
++
++export const make = Effect.gen(function* () {
++  const httpClient = yield* HttpClient.HttpClient;
++  const host = yield* IssueTrackerHost.IssueTrackerHost;
++
++  const storedCredential = (operation: string) =>
++    host.credentials.get(KIND).pipe(
++      Effect.flatMap(
++        Effect.fromOption(() =>
++          fail(operation, "unauthenticated", "Trello is not connected on this server."),
++        ),
++      ),
++      Effect.flatMap((credential) => toCredential(operation, credential)),
++    );
++
++  const refusal = Effect.fn("TrelloApi.refusal")(function* (
++    operation: string,
++    response: HttpClientResponse.HttpClientResponse,
++  ): Effect.fn.Return<never, IssueTrackerError> {
++    const now = yield* Clock.currentTimeMillis;
++    const body = yield* response.text.pipe(Effect.orElseSucceed(() => ""));
++    const message = said(body);
++    if (response.status === 429) {
++      return yield* fail(operation, "rate-limited", "Trello's rate limit was reached.", {
++        retryAt: retryAt(response.headers["retry-after"], now),
++      });
++    }
++    // Trello answers a missing or blank token with 400 "invalid token", not 401.
++    if (response.status === 401 || (response.status === 400 && /invalid token/iu.test(message))) {
++      return yield* fail(operation, "unauthenticated", "Trello rejected the API key or token.");
++    }
++    // A 24-char id that does not exist is 400 "invalid id"; a shortLink that does not is 404.
++    if (response.status === 404 || (response.status === 400 && /invalid id/iu.test(message))) {
++      return yield* fail(operation, "not-found", message || "Trello has nothing at that address.");
++    }
++    // Reads still work on a closed board; only writes are refused, and nothing retries them.
++    if (response.status === 409) {
++      return yield* fail(
++        operation,
++        "failed",
++        message || "This Trello board is closed, so it cannot be edited.",
++      );
++    }
++    return yield* fail(operation, "failed", message || `Trello returned HTTP ${response.status}.`);
++  });
++
++  const send = Effect.fn("TrelloApi.send")(function* <S extends Schema.Top>(
++    operation: string,
++    schema: S,
++    request: {
++      readonly method: Method;
++      readonly path: string;
++      readonly query?: Query;
++      readonly credential?: IssueTrackerCredential | undefined;
++    },
++  ): Effect.fn.Return<S["Type"], IssueTrackerError, S["DecodingServices"]> {
++    yield* Effect.annotateCurrentSpan({ "trello.operation": operation });
++    const credential =
++      request.credential === undefined
++        ? yield* storedCredential(operation)
++        : yield* toCredential(operation, request.credential);
++    const base = HttpClientRequest.make(request.method)(`${BASE_URL}${request.path}`, {
++      urlParams: Object.entries(request.query ?? {}).flatMap(([key, value]) =>
++        value === undefined ? [] : [[key, String(value)] as const],
++      ),
++    }).pipe(
++      HttpClientRequest.acceptJson,
++      HttpClientRequest.setHeader(
++        "Authorization",
++        `OAuth oauth_consumer_key="${headerSafe(credential.key)}", oauth_token="${headerSafe(credential.token)}"`,
++      ),
++    );
++    const unreachable = (cause: unknown) =>
++      fail(operation, "failed", "Trello could not be reached.", { cause });
++    // The deadline covers the body too: Trello can send its headers and then stall.
++    return yield* Effect.gen(function* () {
++      const response = yield* httpClient.execute(base).pipe(Effect.mapError(unreachable));
++      if (response.status < 200 || response.status >= 300) {
++        return yield* refusal(operation, response);
++      }
++      return yield* HttpClientResponse.schemaBodyJson(schema)(response).pipe(
++        Effect.mapError((cause) =>
++          fail(operation, "failed", "Trello returned an unexpected body.", { cause }),
++        ),
++      );
++    }).pipe(
++      Effect.timeout(REQUEST_TIMEOUT),
++      Effect.mapError((error) => (Cause.isTimeoutError(error) ? unreachable(error) : error)),
++    );
++  });
++
++  const member: TrelloApi["Service"]["member"] = (credential) =>
++    send("member", Member, {
++      method: "GET",
++      path: "/members/me",
++      query: { fields: "id,username,fullName,avatarUrl" },
++      credential,
++    });
++
++  const boards: TrelloApi["Service"]["boards"] = (credential) =>
++    send("boards", Schema.Array(Board), {
++      method: "GET",
++      path: "/members/me/boards",
++      query: { fields: "id,name,closed,url", filter: "open" },
++      credential,
++    });
++
++  const createBoard: TrelloApi["Service"]["createBoard"] = (name) =>
++    send("createBoard", Board, {
++      method: "POST",
++      path: "/boards",
++      query: { name, defaultLists: false },
++    });
++
++  const createList: TrelloApi["Service"]["createList"] = (input) =>
++    send("createList", List, {
++      method: "POST",
++      path: "/lists",
++      query: { idBoard: input.boardId, name: input.name, pos: input.pos },
++    });
++
++  const board: TrelloApi["Service"]["board"] = (id) =>
++    send("board", Board, {
++      method: "GET",
++      path: `/boards/${encodeURIComponent(id)}`,
++      query: {
++        fields: "id,name,desc,closed,url",
++        cards: "all",
++        card_fields: CARD_FIELDS,
++        card_members: true,
++        lists: "all",
++        list_fields: "id,name,closed,idBoard,pos",
++        labels: "all",
++        label_fields: "id,name,color,idBoard",
++        members: "all",
++        member_fields: "id,username,fullName,avatarUrl",
++      },
++    });
++
++  const boardLists: TrelloApi["Service"]["boardLists"] = (id) =>
++    send("boardLists", Schema.Array(List), {
++      method: "GET",
++      path: `/boards/${encodeURIComponent(id)}/lists`,
++      query: { filter: "all", fields: "id,name,closed,idBoard,pos" },
++    });
++
++  const boardCards: TrelloApi["Service"]["boardCards"] = (id, options = {}) =>
++    send("boardCards", Schema.Array(Card), {
++      method: "GET",
++      path: `/boards/${encodeURIComponent(id)}/cards`,
++      query: {
++        filter: "all",
++        fields: CARD_FIELDS,
++        limit: options.limit,
++        before: options.before,
++      },
++    });
++
++  const boardLabels: TrelloApi["Service"]["boardLabels"] = (id) =>
++    send("boardLabels", Schema.Array(Label), {
++      method: "GET",
++      path: `/boards/${encodeURIComponent(id)}/labels`,
++      query: { fields: "id,name,color,idBoard", limit: 1000 },
++    });
++
++  const boardMembers: TrelloApi["Service"]["boardMembers"] = (id) =>
++    send("boardMembers", Schema.Array(Member), {
++      method: "GET",
++      path: `/boards/${encodeURIComponent(id)}/members`,
++      query: { fields: "id,username,fullName,avatarUrl" },
++    });
++
++  const card: TrelloApi["Service"]["card"] = (id, options = {}) =>
++    send("card", Card, {
++      method: "GET",
++      path: `/cards/${encodeURIComponent(id)}`,
++      query: { fields: CARD_FIELDS, actions: options.filter, actions_limit: options.limit },
++    });
++
++  const createCard: TrelloApi["Service"]["createCard"] = (input) =>
++    send("createCard", Card, {
++      method: "POST",
++      path: "/cards",
++      query: {
++        idList: input.idList,
++        name: input.name,
++        desc: input.desc,
++        idLabels: csv(input.idLabels),
++        idMembers: csv(input.idMembers),
++        pos: input.pos,
++      },
++    });
++
++  const updateCard: TrelloApi["Service"]["updateCard"] = (id, input) =>
++    send("updateCard", Card, {
++      method: "PUT",
++      path: `/cards/${encodeURIComponent(id)}`,
++      query: {
++        name: input.name,
++        desc: input.desc,
++        closed: input.closed,
++        idList: input.idList,
++        idLabels: csv(input.idLabels),
++        idMembers: csv(input.idMembers),
++        pos: input.pos,
++      },
++    });
++
++  const cardActions: TrelloApi["Service"]["cardActions"] = (id, options) =>
++    send("cardActions", Schema.Array(Action), {
++      method: "GET",
++      path: `/cards/${encodeURIComponent(id)}/actions`,
++      query: { filter: options.filter, limit: options.limit, before: options.before },
++    });
++
++  const addComment: TrelloApi["Service"]["addComment"] = (id, text) =>
++    send("addComment", Action, {
++      method: "POST",
++      path: `/cards/${encodeURIComponent(id)}/actions/comments`,
++      query: { text },
++    });
++
++  const addLabel: TrelloApi["Service"]["addLabel"] = (cardId, labelId) =>
++    send("addLabel", Schema.Unknown, {
++      method: "POST",
++      path: `/cards/${encodeURIComponent(cardId)}/idLabels`,
++      query: { value: labelId },
++    }).pipe(Effect.asVoid);
++
++  const removeLabel: TrelloApi["Service"]["removeLabel"] = (cardId, labelId) =>
++    send("removeLabel", Schema.Unknown, {
++      method: "DELETE",
++      path: `/cards/${encodeURIComponent(cardId)}/idLabels/${encodeURIComponent(labelId)}`,
++    }).pipe(Effect.asVoid);
++
++  const addMember: TrelloApi["Service"]["addMember"] = (cardId, memberId) =>
++    send("addMember", Schema.Unknown, {
++      method: "POST",
++      path: `/cards/${encodeURIComponent(cardId)}/idMembers`,
++      query: { value: memberId },
++    }).pipe(Effect.asVoid);
++
++  const removeMember: TrelloApi["Service"]["removeMember"] = (cardId, memberId) =>
++    send("removeMember", Schema.Unknown, {
++      method: "DELETE",
++      path: `/cards/${encodeURIComponent(cardId)}/idMembers/${encodeURIComponent(memberId)}`,
++    }).pipe(Effect.asVoid);
++
++  return TrelloApi.of({
++    member,
++    boards,
++    createBoard,
++    createList,
++    board,
++    boardLists,
++    boardCards,
++    boardLabels,
++    boardMembers,
++    card,
++    createCard,
++    updateCard,
++    cardActions,
++    addComment,
++    addLabel,
++    removeLabel,
++    addMember,
++    removeMember,
++  });
++});
++
++export const layer = Layer.effect(TrelloApi, make);
+diff --git a/packages/issue-tracker-trello/src/server/TrelloIssueTracker.test.ts b/packages/issue-tracker-trello/src/server/TrelloIssueTracker.test.ts
+new file mode 100644
+index 0000000000..df6d3c68f5
+--- /dev/null
++++ b/packages/issue-tracker-trello/src/server/TrelloIssueTracker.test.ts
+@@ -0,0 +1,1065 @@
++import { describe, expect, it } from "@effect/vitest";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
++import { HttpClient, HttpClientResponse } from "effect/http";
++import type { IssueTrackerCredential } from "@t3tools/source-control-core/server/IssueTracker";
++import * as IssueTrackerHost from "@t3tools/source-control-core/server/IssueTrackerHost";
++
++import * as TrelloApi from "./TrelloApi.ts";
++import * as TrelloIssueTracker from "./TrelloIssueTracker.ts";
++
++const STORED: IssueTrackerCredential = { token: "tok_stored", fields: { key: "key_stored" } };
++
++const JULIUS = { id: "m_julius", username: "julius", fullName: "Julius Marminge" };
++const THEO = { id: "m_theo", username: "theo", fullName: "Theo Browne" };
++const BUG = { id: "label_bug", name: "bug", color: "red", idBoard: "board_1" };
++const URGENT = { id: "label_urgent", name: "urgent", color: "yellow", idBoard: "board_1" };
++
++const card = (n: number, overrides: Record<string, unknown> = {}) => ({
++  id: `${(0x65000000 + n).toString(16)}0000000000000001`,
++  name: `Card ${n}`,
++  desc: `body ${n}`,
++  closed: false,
++  idBoard: "board_1",
++  idList: "l_todo",
++  idShort: n,
++  shortLink: `short${String(n).padStart(3, "0")}`,
++  url: `https://trello.com/c/short${String(n).padStart(3, "0")}`,
++  dateLastActivity: `2026-12-01T10:00:00.000Z`,
++  labels: [],
++  idMembers: [],
++  badges: { comments: n },
++  ...overrides,
++});
++
++const baseBoard = () => ({
++  id: "board_1",
++  name: "Work",
++  closed: false,
++  url: "https://trello.com/b/board_1/work",
++  lists: [
++    { id: "l_todo", name: "To Do", closed: false, pos: 1 },
++    // Open despite its name: the list's own flag decides.
++    { id: "l_done", name: "Done", closed: false, pos: 2 },
++    { id: "l_hopper", name: "IN THE HOPPER", closed: true, pos: 3 },
++    { id: "l_doing", name: "Doing", closed: false, pos: 4 },
++    { id: "l_doing2", name: "Doing", closed: false, pos: 5 },
++    { id: "l_archived", name: "Archived", closed: false, pos: 6 },
++  ],
++  labels: [BUG, URGENT],
++  members: [JULIUS, THEO],
++  cards: [
++    card(1, { idList: "l_todo", labels: [BUG], idMembers: [JULIUS.id], desc: "alpha" }),
++    card(2, {
++      idList: "l_done",
++      labels: [BUG, URGENT],
++      idMembers: [THEO.id],
++      desc: "beta",
++      dateLastActivity: "2026-12-01T10:00:00.000Z",
++    }),
++    card(3, { idList: "l_hopper", desc: "gamma", dateLastActivity: "2026-12-07T10:00:00.000Z" }),
++    card(4, {
++      idList: "l_doing",
++      closed: true,
++      dateClosed: "2026-12-04T12:00:00.000Z",
++      desc: "delta",
++      dateLastActivity: "2026-12-02T10:00:00.000Z",
++    }),
++    card(5, { idList: "l_doing2", desc: "epsilon", dateLastActivity: "2026-12-06T10:00:00.000Z" }),
++    card(6, { idList: "l_archived", desc: "zeta", dateLastActivity: "2026-12-03T10:00:00.000Z" }),
++    card(7, {
++      idList: "l_todo",
++      labels: [URGENT],
++      idMembers: [JULIUS.id],
++      desc: "eta",
++      dateLastActivity: "2026-12-04T10:00:00.000Z",
++    }),
++  ],
++});
++
++const commentAction = (id: string, text: string, creator = JULIUS) => ({
++  id,
++  type: "commentCard",
++  date: "2026-12-01T11:00:00.000Z",
++  data: { text },
++  memberCreator: creator,
++});
++
++interface Seen {
++  readonly method: string;
++  readonly path: string;
++  readonly query: URLSearchParams;
++  readonly authorization: string | undefined;
++}
++
++/** Answers each request by `METHOD /path`, the way Trello would. */
++function fakeTrello(
++  answers: Record<string, (seen: Seen) => unknown>,
++  stored: IssueTrackerCredential | null = STORED,
++) {
++  const requests: Seen[] = [];
++  const http = Layer.succeed(
++    HttpClient.HttpClient,
++    HttpClient.make((request) =>
++      Effect.sync(() => {
++        const url = new URL(request.url);
++        for (const [key, value] of request.urlParams.params) {
++          if (typeof value === "string") url.searchParams.append(key, value);
++        }
++        const seen: Seen = {
++          method: request.method,
++          path: url.pathname,
++          query: url.searchParams,
++          authorization: request.headers.authorization,
++        };
++        requests.push(seen);
++        const answer = answers[`${seen.method} ${seen.path}`];
++        const answered = answer?.(seen);
++        const response =
++          answered instanceof Response
++            ? answered
++            : answer === undefined
++              ? new Response("The requested resource was not found.", { status: 404 })
++              : Response.json(answered);
++        return HttpClientResponse.fromWeb(request, response);
++      }),
++    ),
++  );
++  const host = Layer.succeed(
++    IssueTrackerHost.IssueTrackerHost,
++    IssueTrackerHost.IssueTrackerHost.of({
++      credentials: { get: () => Effect.succeed(Option.fromNullishOr(stored)) },
++    }),
++  );
++  const tracker = TrelloIssueTracker.make.pipe(
++    Effect.provide(TrelloApi.layer.pipe(Layer.provide(Layer.merge(http, host)))),
++  );
++  return { tracker, requests };
++}
++
++const input = {
++  cwd: "/w/project",
++  host: "trello.com",
++  scope: "board_1",
++  state: "open",
++  involvement: "all",
++  limit: 30,
++  sort: "updated",
++} as const;
++
++describe("TrelloIssueTracker.listIssues", () => {
++  it.effect("maps a list's own closed flag, archived cards and duplicate names", () =>
++    Effect.gen(function* () {
++      const { tracker } = fakeTrello({ "GET /1/boards/board_1": () => baseBoard() });
++      const api = yield* tracker;
++      const page = yield* api.listIssues({ ...input, state: "all", limit: 100 });
++      const byKey = new Map(page.items.map((issue) => [issue.key, issue]));
++      expect(byKey.get("short001")?.state).toEqual({ category: "open", name: "To Do" });
++      // Named Done, but the list is open.
++      expect(byKey.get("short002")?.state).toEqual({ category: "open", name: "Done" });
++      // Closed list.
++      expect(byKey.get("short003")?.state).toEqual({ category: "closed", name: "IN THE HOPPER" });
++      // Archived card, wherever its list stands.
++      expect(byKey.get("short004")?.state).toEqual({
++        category: "closed",
++        name: "Archived",
++        closeReason: "archived",
++      });
++      expect(byKey.get("short004")?.closedAt).toBe("2026-12-04T12:00:00.000Z");
++      // Duplicate list names are told apart in pos order.
++      expect(byKey.get("short005")?.state.name).toBe("Doing (2)");
++      // A list named Archived yields to the archive's own state name.
++      expect(byKey.get("short006")?.state.name).toBe("Archived (2)");
++      expect(byKey.get("short001")).toMatchObject({
++        displayKey: "#1",
++        title: "Card 1",
++        url: "https://trello.com/c/short001",
++        author: null,
++        assignees: [{ login: "julius", name: "Julius Marminge" }],
++        labels: [{ name: "bug", color: "red" }],
++        commentCount: 1,
++      });
++      expect(page.nextCursor).toBeNull();
++    }),
++  );
++
++  it.effect("filters by state, labels, assignee, query and involvement", () =>
++    Effect.gen(function* () {
++      const { tracker } = fakeTrello({ "GET /1/boards/board_1": () => baseBoard() });
++      const api = yield* tracker;
++      const keys = (page: { items: ReadonlyArray<{ key: string }> }) =>
++        page.items.map((issue) => issue.key);
++
++      expect(keys(yield* api.listIssues({ ...input, state: "open", limit: 100 }))).toEqual([
++        "short005",
++        "short007",
++        "short006",
++        "short001",
++        "short002",
++      ]);
++      expect(keys(yield* api.listIssues({ ...input, state: "closed", limit: 100 }))).toEqual([
++        "short003",
++        "short004",
++      ]);
++      expect(
++        keys(yield* api.listIssues({ ...input, state: "all", labels: ["bug"], limit: 100 })),
++      ).toEqual(["short001", "short002"]);
++      expect(
++        keys(
++          yield* api.listIssues({ ...input, state: "all", labels: ["bug", "urgent"], limit: 100 }),
++        ),
++      ).toEqual(["short002"]);
++      expect(
++        keys(yield* api.listIssues({ ...input, state: "all", assignee: "theo", limit: 100 })),
++      ).toEqual(["short002"]);
++      expect(
++        keys(yield* api.listIssues({ ...input, state: "all", query: "DELTA", limit: 100 })),
++      ).toEqual(["short004"]);
++      expect(
++        keys(
++          yield* api.listIssues({
++            ...input,
++            state: "all",
++            involvement: "assigned",
++            viewer: "julius",
++            limit: 100,
++          }),
++        ),
++      ).toEqual(["short007", "short001"]);
++    }),
++  );
++
++  it.effect("sorts by updated or created and pages with an offset cursor", () =>
++    Effect.gen(function* () {
++      const { tracker } = fakeTrello({ "GET /1/boards/board_1": () => baseBoard() });
++      const api = yield* tracker;
++      const updated = yield* api.listIssues({ ...input, state: "all", sort: "updated", limit: 3 });
++      expect(updated.items.map((issue) => issue.key)).toEqual(["short003", "short005", "short007"]);
++      expect(updated.nextCursor).toBe("3");
++      const second = yield* api.listIssues({
++        ...input,
++        state: "all",
++        sort: "updated",
++        limit: 3,
++        cursor: updated.nextCursor!,
++      });
++      expect(second.items.map((issue) => issue.key)).toEqual(["short006", "short004", "short001"]);
++      expect(second.nextCursor).toBe("6");
++      const last = yield* api.listIssues({
++        ...input,
++        state: "all",
++        sort: "updated",
++        limit: 3,
++        cursor: second.nextCursor!,
++      });
++      expect(last.items.map((issue) => issue.key)).toEqual(["short002"]);
++      expect(last.nextCursor).toBeNull();
++
++      const created = yield* api.listIssues({ ...input, state: "all", sort: "created", limit: 3 });
++      expect(created.items.map((issue) => issue.key)).toEqual(["short007", "short006", "short005"]);
++    }),
++  );
++
++  it.effect("reads an empty board as an empty page", () =>
++    Effect.gen(function* () {
++      const { tracker } = fakeTrello({
++        "GET /1/boards/board_1": () => ({ ...baseBoard(), cards: [], lists: [] }),
++      });
++      const api = yield* tracker;
++      const page = yield* api.listIssues(input);
++      expect(page).toEqual({ items: [], nextCursor: null });
++    }),
++  );
++
++  it.effect("refuses involvement Trello cannot filter cheaply", () =>
++    Effect.gen(function* () {
++      const { tracker } = fakeTrello({ "GET /1/boards/board_1": () => baseBoard() });
++      const api = yield* tracker;
++      for (const involvement of ["authored", "mentioned"] as const) {
++        const error = yield* api
++          .listIssues({ ...input, involvement, viewer: "julius" })
++          .pipe(Effect.flip);
++        expect(error.detail).toContain(involvement);
++        expect(error.detail).toContain("not supported yet");
++      }
++    }),
++  );
++
++  it.effect("reports binding-declared lists closed even while Trello keeps them open", () =>
++    Effect.gen(function* () {
++      const { tracker } = fakeTrello({ "GET /1/boards/board_1": () => baseBoard() });
++      const api = yield* tracker;
++      // A bridge board's Done list: visible in Trello, closed in T3 by declaration.
++      const binding = {
++        tracker: TrelloApi.KIND,
++        scope: "board_1",
++        closedListIds: ["l_done"],
++      } as const;
++      const closed = yield* api.listIssues({ ...input, state: "closed", limit: 100, binding });
++      expect(closed.items.find((issue) => issue.key === "short002")?.state).toEqual({
++        category: "closed",
++        name: "Done",
++      });
++      const open = yield* api.listIssues({ ...input, state: "open", limit: 100, binding });
++      expect(open.items.map((issue) => issue.key)).not.toContain("short002");
++    }),
++  );
++
++  it.effect("reuses a board read until refresh asks for a new one", () =>
++    Effect.gen(function* () {
++      let cards = [card(1)];
++      const { tracker, requests } = fakeTrello({
++        "GET /1/boards/board_1": () => ({ ...baseBoard(), cards }),
++      });
++      const api = yield* tracker;
++      expect((yield* api.listIssues(input)).items).toHaveLength(1);
++      cards = [card(1), card(2)];
++      expect((yield* api.listIssues(input)).items).toHaveLength(1);
++      expect((yield* api.listIssues({ ...input, refresh: true })).items).toHaveLength(2);
++      expect(requests.filter((request) => request.path === "/1/boards/board_1")).toHaveLength(2);
++    }),
++  );
++});
++
++describe("TrelloIssueTracker.getIssue and getComments", () => {
++  const detailCard = () =>
++    card(2, {
++      idList: "l_done",
++      labels: [BUG, URGENT],
++      idMembers: [THEO.id],
++      desc: "alpha\nbody",
++      actions: [commentAction("a2", "newest"), commentAction("a1", "oldest", THEO)],
++    });
++
++  it.effect("reads a card with its states, first comments and viewer in one pass", () =>
++    Effect.gen(function* () {
++      const { tracker, requests } = fakeTrello({
++        "GET /1/cards/short002": () => detailCard(),
++        "GET /1/boards/board_1": () => baseBoard(),
++        "GET /1/members/me": () => JULIUS,
++      });
++      const api = yield* tracker;
++      const detail = yield* api.getIssue({ ...input, key: "short002" });
++      expect(detail).toMatchObject({
++        key: "short002",
++        displayKey: "#2",
++        title: "Card 2",
++        url: "https://trello.com/c/short002",
++        author: null,
++        body: "alpha\nbody",
++        viewer: "julius",
++        state: { category: "open", name: "Done" },
++        assignees: [{ login: "theo", name: "Theo Browne" }],
++        labels: [
++          { name: "bug", color: "red" },
++          { name: "urgent", color: "yellow" },
++        ],
++        commentCount: 2,
++        viewerPermissions: {
++          setState: true,
++          comment: true,
++          edit: true,
++          labels: true,
++          assignees: true,
++        },
++        events: [],
++        linkedPullRequests: [],
++      });
++      // Every list in pos order (closed ones closed), then the archive; duplicates suffixed.
++      expect(detail.states).toEqual([
++        { category: "open", name: "To Do" },
++        { category: "open", name: "Done" },
++        { category: "closed", name: "IN THE HOPPER" },
++        { category: "open", name: "Doing" },
++        { category: "open", name: "Doing (2)" },
++        { category: "open", name: "Archived (2)" },
++        { category: "closed", name: "Archived", closeReason: "archived" },
++      ]);
++      expect(detail.comments).toEqual([
++        {
++          id: "a2",
++          author: { login: "julius", name: "Julius Marminge", avatarUrl: null },
++          body: "newest",
++          createdAt: "2026-12-01T11:00:00.000Z",
++          url: "https://trello.com/c/short002",
++        },
++        {
++          id: "a1",
++          author: { login: "theo", name: "Theo Browne", avatarUrl: null },
++          body: "oldest",
++          createdAt: "2026-12-01T11:00:00.000Z",
++          url: "https://trello.com/c/short002",
++        },
++      ]);
++      expect(detail.commentsCursor).toBeNull();
++      const cardRequest = requests.find((request) => request.path === "/1/cards/short002");
++      expect(cardRequest?.query.get("actions")).toBe("commentCard");
++      expect(cardRequest?.query.get("actions_limit")).toBe("50");
++    }),
++  );
++
++  it.effect("reads an archived card as Archived with its closing time", () =>
++    Effect.gen(function* () {
++      const { tracker } = fakeTrello({
++        "GET /1/cards/short004": () =>
++          card(4, {
++            idList: "l_doing",
++            closed: true,
++            dateClosed: "2026-12-04T12:00:00.000Z",
++            actions: [],
++          }),
++        "GET /1/boards/board_1": () => baseBoard(),
++        "GET /1/members/me": () => JULIUS,
++      });
++      const api = yield* tracker;
++      const detail = yield* api.getIssue({ ...input, key: "short004" });
++      expect(detail.state).toEqual({
++        category: "closed",
++        name: "Archived",
++        closeReason: "archived",
++      });
++      expect(detail.closedAt).toBe("2026-12-04T12:00:00.000Z");
++      expect(detail.comments).toEqual([]);
++      expect(detail.commentsCursor).toBeNull();
++    }),
++  );
++
++  it.effect("pages older comments backwards from the oldest action handed over", () =>
++    Effect.gen(function* () {
++      const newest = Array.from({ length: 50 }, (_, i) =>
++        commentAction(`a${String(50 - i).padStart(2, "0")}`, `comment ${50 - i}`),
++      );
++      const { tracker, requests } = fakeTrello({
++        "GET /1/cards/short002": () => card(2, { actions: newest }),
++        "GET /1/cards/short002/actions": ({ query }) =>
++          query.get("before") === "a01" ? [commentAction("a00", "the very first")] : [],
++        "GET /1/boards/board_1": () => baseBoard(),
++        "GET /1/members/me": () => JULIUS,
++      });
++      const api = yield* tracker;
++      const detail = yield* api.getIssue({ ...input, key: "short002" });
++      expect(detail.comments).toHaveLength(50);
++      expect(detail.commentsCursor).toBe("a01");
++
++      const page = yield* api.getComments({
++        ...input,
++        key: "short002",
++        cursor: detail.commentsCursor!,
++      });
++      expect(page.comments.map((comment) => [comment.id, comment.body])).toEqual([
++        ["a00", "the very first"],
++      ]);
++      expect(page.nextCursor).toBeNull();
++      const actionsRequest = requests.find((request) => request.path.endsWith("/actions"));
++      expect(actionsRequest?.query.get("filter")).toBe("commentCard");
++      expect(actionsRequest?.query.get("limit")).toBe("50");
++      expect(actionsRequest?.query.get("before")).toBe("a01");
++    }),
++  );
++
++  it.effect("refuses a card Trello does not have, and tolerates a failed viewer read", () =>
++    Effect.gen(function* () {
++      const missing = fakeTrello({
++        "GET /1/cards/nope0000": () => new Response("Card not found", { status: 404 }),
++      });
++      const missingApi = yield* missing.tracker;
++      const error = yield* missingApi.getIssue({ ...input, key: "nope0000" }).pipe(Effect.flip);
++      expect(error.reason).toBe("not-found");
++      expect(error.detail).toContain("Card not found");
++
++      const { tracker } = fakeTrello({
++        "GET /1/cards/short002": () => detailCard(),
++        "GET /1/boards/board_1": () => baseBoard(),
++        "GET /1/members/me": () => new Response("boom", { status: 500 }),
++      });
++      const api = yield* tracker;
++      const detail = yield* api.getIssue({ ...input, key: "short002" });
++      expect(detail.viewer).toBeNull();
++      expect(detail.body).toBe("alpha\nbody");
++    }),
++  );
++
++  it.effect("provisions its own board with the canonical lists and binding hints", () =>
++    Effect.gen(function* () {
++      const { tracker, requests } = fakeTrello({
++        "POST /1/boards": () => ({ id: "board_new", name: "T3 Test" }),
++        "POST /1/lists": ({ query }) => ({
++          id: `id_${query.get("name")}`,
++          name: query.get("name"),
++          idBoard: "board_new",
++          closed: false,
++          pos: 1,
++        }),
++      });
++      const api = yield* tracker;
++      expect(api.standalone.provisioning).toBe(true);
++      const provisioned = yield* api.provisionScope!({ name: "T3 Test" });
++      expect(provisioned).toEqual({
++        scope: "board_new",
++        defaultListId: "id_Todo",
++        closedListIds: ["id_Done", "id_Canceled"],
++      });
++      expect(
++        requests
++          .filter((request) => request.path === "/1/lists")
++          .map((request) => request.query.get("name")),
++      ).toEqual(["Backlog", "Todo", "In Progress", "Done", "Canceled"]);
++      // Explicit ascending pos is what keeps that order on the board itself.
++      expect(
++        requests
++          .filter((request) => request.path === "/1/lists")
++          .map((request) => request.query.get("pos")),
++      ).toEqual(["1024", "2048", "3072", "4096", "5120"]);
++    }),
++  );
++
++  it.effect("marks binding-declared lists closed in a card's states", () =>
++    Effect.gen(function* () {
++      const { tracker } = fakeTrello({
++        "GET /1/cards/short002": () => detailCard(),
++        "GET /1/boards/board_1": () => baseBoard(),
++        "GET /1/members/me": () => JULIUS,
++      });
++      const api = yield* tracker;
++      const binding = {
++        tracker: TrelloApi.KIND,
++        scope: "board_1",
++        closedListIds: ["l_done"],
++      } as const;
++      const detail = yield* api.getIssue({ ...input, key: "short002", binding });
++      expect(detail.state).toEqual({ category: "closed", name: "Done" });
++      expect(detail.states).toContainEqual({ category: "closed", name: "Done" });
++    }),
++  );
++
++  it.effect("posts a comment, refuses internal notes, and surfaces a closed board", () =>
++    Effect.gen(function* () {
++      const { tracker, requests } = fakeTrello({
++        "POST /1/cards/short002/actions/comments": () => commentAction("a9", "Looking"),
++      });
++      const api = yield* tracker;
++      const target = { cwd: input.cwd, host: input.host, scope: input.scope, key: "short002" };
++      yield* api.comment!({ ...target, body: "Looking" });
++      expect(requests[0]?.query.get("text")).toBe("Looking");
++
++      const before = requests.length;
++      const internal = yield* api.comment!({
++        ...target,
++        body: "secret",
++        audience: "internal",
++      }).pipe(Effect.flip);
++      expect(internal.detail).toContain("no internal notes");
++      expect(requests).toHaveLength(before);
++
++      const closed = fakeTrello({
++        "POST /1/cards/short002/actions/comments": () =>
++          new Response("Closed boards cannot be edited.", { status: 409 }),
++      });
++      const closedApi = yield* closed.tracker;
++      const refused = yield* closedApi.comment!({ ...target, body: "Looking" }).pipe(Effect.flip);
++      expect(refused.reason).toBe("failed");
++      expect(refused.detail).toBe("Closed boards cannot be edited.");
++    }),
++  );
++});
++
++describe("TrelloIssueTracker.create", () => {
++  const scope = { cwd: input.cwd, host: input.host, scope: input.scope };
++  const createInput = { ...scope, title: "New card", body: "Hello", labels: [], assignees: [] };
++
++  const fakeCreate = (board: ReturnType<typeof baseBoard>, created = card(9)) =>
++    fakeTrello({
++      "GET /1/boards/board_1": () => board,
++      "POST /1/cards": () => created,
++    });
++  const posted = (
++    requests: ReadonlyArray<{
++      readonly method: string;
++      readonly path: string;
++      readonly query: URLSearchParams;
++    }>,
++  ) => requests.find((request) => request.method === "POST");
++
++  it.effect("files into To Do when the board has no Backlog, resolving labels and members", () =>
++    Effect.gen(function* () {
++      const { tracker, requests } = fakeCreate(baseBoard(), card(9, { idList: "l_todo" }));
++      const api = yield* tracker;
++      const created = yield* api.create!({
++        ...createInput,
++        labels: ["bug"],
++        assignees: ["theo"],
++      });
++      expect(created).toEqual({
++        key: "short009",
++        displayKey: "#9",
++        url: "https://trello.com/c/short009",
++      });
++      const request = posted(requests);
++      expect(request?.query.get("idList")).toBe("l_todo");
++      expect(request?.query.get("name")).toBe("New card");
++      expect(request?.query.get("desc")).toBe("Hello");
++      expect(request?.query.get("idLabels")).toBe("label_bug");
++      expect(request?.query.get("idMembers")).toBe("m_theo");
++    }),
++  );
++
++  it.effect("prefers a Backlog list over To Do, case-insensitively", () =>
++    Effect.gen(function* () {
++      const board = {
++        ...baseBoard(),
++        lists: [
++          { id: "l_todo", name: "Todo", closed: false, pos: 1 },
++          { id: "l_back", name: "backlog", closed: false, pos: 2 },
++        ],
++      };
++      const { tracker, requests } = fakeCreate(board, card(9, { idList: "l_back" }));
++      const api = yield* tracker;
++      yield* api.create!(createInput);
++      expect(posted(requests)?.query.get("idList")).toBe("l_back");
++      // No body beyond the title means no desc parameter at all.
++      expect(posted(requests)?.query.get("desc")).toBe("Hello");
++    }),
++  );
++
++  it.effect("uses the binding's default list even when that list is closed", () =>
++    Effect.gen(function* () {
++      const { tracker, requests } = fakeCreate(baseBoard(), card(9, { idList: "l_hopper" }));
++      const api = yield* tracker;
++      const binding = {
++        tracker: TrelloApi.KIND,
++        scope: "board_1",
++        defaultListId: "l_hopper",
++      } as const;
++      yield* api.create!({ ...createInput, binding });
++      expect(posted(requests)?.query.get("idList")).toBe("l_hopper");
++
++      const stale = fakeCreate(baseBoard());
++      const staleApi = yield* stale.tracker;
++      const error = yield* staleApi.create!({
++        ...createInput,
++        binding: { ...binding, defaultListId: "list_gone" },
++      }).pipe(Effect.flip);
++      expect(error.detail).toContain("default list is not on this board");
++      expect(stale.requests.some((request) => request.method === "POST")).toBe(false);
++    }),
++  );
++
++  it.effect("refuses unknown or ambiguous labels and non-members before posting", () =>
++    Effect.gen(function* () {
++      const { tracker, requests } = fakeCreate(baseBoard());
++      const api = yield* tracker;
++      const unknownLabel = yield* api.create!({ ...createInput, labels: ["nope"] }).pipe(
++        Effect.flip,
++      );
++      expect(unknownLabel.detail).toContain('no label named "nope"');
++
++      const unknownMember = yield* api.create!({ ...createInput, assignees: ["ghost"] }).pipe(
++        Effect.flip,
++      );
++      expect(unknownMember.detail).toContain('"ghost" is not a member');
++
++      const ambiguous = fakeCreate({
++        ...baseBoard(),
++        labels: [
++          ...baseBoard().labels,
++          { id: "label_bug2", name: "bug", color: "orange", idBoard: "board_1" },
++        ],
++      });
++      const ambiguousApi = yield* ambiguous.tracker;
++      const clash = yield* ambiguousApi.create!({ ...createInput, labels: ["bug"] }).pipe(
++        Effect.flip,
++      );
++      expect(clash.detail).toContain("ambiguous");
++
++      expect(requests.some((request) => request.method === "POST")).toBe(false);
++      expect(ambiguous.requests.some((request) => request.method === "POST")).toBe(false);
++    }),
++  );
++
++  it.effect("reads its own writes: creating invalidates the cached board", () =>
++    Effect.gen(function* () {
++      const filed = card(9, { idList: "l_todo" });
++      let boardCards: ReadonlyArray<unknown> = [];
++      const { tracker, requests } = fakeTrello({
++        "GET /1/boards/board_1": () => ({ ...baseBoard(), cards: boardCards }),
++        "POST /1/cards": () => filed,
++      });
++      const api = yield* tracker;
++      yield* api.create!(createInput);
++      boardCards = [filed];
++      const page = yield* api.listIssues({ ...input, state: "open", limit: 10 });
++      expect(page.items.map((issue) => issue.key)).toContain("short009");
++      expect(requests.filter((request) => request.path === "/1/boards/board_1")).toHaveLength(2);
++    }),
++  );
++
++  it.effect("refuses a board with no open list and omits an empty body", () =>
++    Effect.gen(function* () {
++      const closedBoard = {
++        ...baseBoard(),
++        lists: baseBoard().lists.map((list) => ({ ...list, closed: true })),
++      };
++      const { tracker } = fakeCreate(closedBoard);
++      const api = yield* tracker;
++      const error = yield* api.create!(createInput).pipe(Effect.flip);
++      expect(error.detail).toContain("no open list");
++
++      const { tracker: emptyBodyTracker, requests } = fakeCreate(baseBoard());
++      const emptyApi = yield* emptyBodyTracker;
++      yield* emptyApi.create!({ ...createInput, body: "" });
++      expect(posted(requests)?.query.get("desc")).toBeNull();
++      expect(posted(requests)?.query.get("idLabels")).toBeNull();
++    }),
++  );
++});
++
++describe("TrelloIssueTracker.update", () => {
++  const target = { cwd: input.cwd, host: input.host, scope: "board_1", key: "short002" };
++  const existing = () => card(2, { idList: "l_done", labels: [BUG], idMembers: [JULIUS.id] });
++
++  const fakeUpdate = (
++    fixture: ReturnType<typeof existing>,
++    board: ReturnType<typeof baseBoard> = baseBoard(),
++  ) =>
++    fakeTrello({
++      "GET /1/cards/short002": () => fixture,
++      "GET /1/boards/board_1": () => board,
++      "PUT /1/cards/short002": () => ({ ...fixture, name: "Renamed" }),
++    });
++  const put = (requests: ReadonlyArray<Seen>) =>
++    requests.find((request) => request.method === "PUT");
++
++  it.effect("writes title, body and whole label/member sets in one PUT", () =>
++    Effect.gen(function* () {
++      const { tracker, requests } = fakeUpdate(existing());
++      const api = yield* tracker;
++      yield* api.update!({
++        ...target,
++        title: "Renamed",
++        body: "New body",
++        labels: ["urgent"],
++        assignees: ["theo"],
++      });
++      const request = put(requests);
++      expect(request?.query.get("name")).toBe("Renamed");
++      expect(request?.query.get("desc")).toBe("New body");
++      expect(request?.query.get("idLabels")).toBe("label_urgent");
++      expect(request?.query.get("idMembers")).toBe("m_theo");
++    }),
++  );
++
++  it.effect("clears labels and members on empty sets and leaves unnamed fields alone", () =>
++    Effect.gen(function* () {
++      const cleared = fakeUpdate(existing());
++      const clearedApi = yield* cleared.tracker;
++      yield* clearedApi.update!({ ...target, labels: [], assignees: [] });
++      expect(put(cleared.requests)?.query.get("idLabels")).toBe("");
++      expect(put(cleared.requests)?.query.get("idMembers")).toBe("");
++
++      const partial = fakeUpdate(existing());
++      const partialApi = yield* partial.tracker;
++      yield* partialApi.update!({ ...target, title: "Renamed" });
++      expect(put(partial.requests)?.query.get("desc")).toBeNull();
++      expect(put(partial.requests)?.query.get("idLabels")).toBeNull();
++      expect(put(partial.requests)?.query.get("idMembers")).toBeNull();
++    }),
++  );
++
++  it.effect("refuses a card from another board and an archived card before writing", () =>
++    Effect.gen(function* () {
++      const foreign = fakeUpdate({ ...existing(), idBoard: "board_other" });
++      const foreignApi = yield* foreign.tracker;
++      const crossBoard = yield* foreignApi.update!({ ...target, title: "Renamed" }).pipe(
++        Effect.flip,
++      );
++      expect(crossBoard.detail).toContain("different Trello board");
++      expect(put(foreign.requests)).toBeUndefined();
++
++      const archived = fakeUpdate({ ...existing(), closed: true });
++      const archivedApi = yield* archived.tracker;
++      const refusal = yield* archivedApi.update!({ ...target, title: "Renamed" }).pipe(Effect.flip);
++      expect(refusal.detail).toContain("archived");
++      expect(put(archived.requests)).toBeUndefined();
++    }),
++  );
++
++  it.effect("refuses unknown labels and non-members before writing", () =>
++    Effect.gen(function* () {
++      const { tracker, requests } = fakeUpdate(existing());
++      const api = yield* tracker;
++      const label = yield* api.update!({ ...target, labels: ["nope"] }).pipe(Effect.flip);
++      expect(label.detail).toContain('no label named "nope"');
++      const member = yield* api.update!({ ...target, assignees: ["ghost"] }).pipe(Effect.flip);
++      expect(member.detail).toContain('"ghost" is not a member');
++      expect(put(requests)).toBeUndefined();
++    }),
++  );
++
++  it.effect("reads its own writes: updating invalidates the cached board", () =>
++    Effect.gen(function* () {
++      const renamed = { ...existing(), name: "Renamed" };
++      let boardCards: ReadonlyArray<unknown> = [existing()];
++      const { tracker, requests } = fakeTrello({
++        "GET /1/cards/short002": () => existing(),
++        "GET /1/boards/board_1": () => ({ ...baseBoard(), cards: boardCards }),
++        "PUT /1/cards/short002": () => renamed,
++      });
++      const api = yield* tracker;
++      yield* api.listIssues({ ...input, state: "all", limit: 10 });
++      yield* api.update!({ ...target, title: "Renamed" });
++      boardCards = [renamed];
++      const page = yield* api.listIssues({ ...input, state: "all", limit: 10 });
++      expect(page.items.find((issue) => issue.key === "short002")?.title).toBe("Renamed");
++      expect(requests.filter((request) => request.path === "/1/boards/board_1")).toHaveLength(2);
++    }),
++  );
++});
++
++describe("TrelloIssueTracker.setState", () => {
++  const target = { cwd: input.cwd, host: input.host, scope: "board_1", key: "short002" };
++
++  const fakeMove = (fixture: ReturnType<typeof card>) =>
++    fakeTrello({
++      [`GET /1/cards/${fixture.shortLink}`]: () => fixture,
++      "GET /1/boards/board_1": () => baseBoard(),
++      [`PUT /1/cards/${fixture.shortLink}`]: () => fixture,
++    });
++  const put = (requests: ReadonlyArray<Seen>) =>
++    requests.find((request) => request.method === "PUT");
++
++  it.effect("moves between lists, into a closed list, and archives", () =>
++    Effect.gen(function* () {
++      const moving = fakeMove(card(2, { idList: "l_done" }));
++      const movingApi = yield* moving.tracker;
++      yield* movingApi.setState!({ ...target, state: "To Do" });
++      expect(put(moving.requests)?.query.get("idList")).toBe("l_todo");
++      expect(put(moving.requests)?.query.get("closed")).toBe("false");
++
++      const closing = fakeMove(card(2, { idList: "l_done" }));
++      const closingApi = yield* closing.tracker;
++      yield* closingApi.setState!({ ...target, state: "IN THE HOPPER" });
++      expect(put(closing.requests)?.query.get("idList")).toBe("l_hopper");
++      expect(put(closing.requests)?.query.get("closed")).toBe("false");
++
++      const archiving = fakeMove(card(2, { idList: "l_done" }));
++      const archivingApi = yield* archiving.tracker;
++      yield* archivingApi.setState!({ ...target, state: "Archived" });
++      expect(put(archiving.requests)?.query.get("closed")).toBe("true");
++      expect(put(archiving.requests)?.query.get("idList")).toBeNull();
++    }),
++  );
++
++  it.effect("unarchives when moving an archived card, by idList and closed together", () =>
++    Effect.gen(function* () {
++      const { tracker, requests } = fakeMove(
++        card(4, { idList: "l_doing", closed: true, dateClosed: "2026-12-04T12:00:00.000Z" }),
++      );
++      const api = yield* tracker;
++      yield* api.setState!({ ...target, key: "short004", state: "To Do" });
++      expect(requests.find((r) => r.method === "PUT")?.query.get("idList")).toBe("l_todo");
++      expect(requests.find((r) => r.method === "PUT")?.query.get("closed")).toBe("false");
++    }),
++  );
++
++  it.effect("resolves displayed duplicate names to the right list", () =>
++    Effect.gen(function* () {
++      const second = fakeMove(card(2, { idList: "l_todo" }));
++      const secondApi = yield* second.tracker;
++      yield* secondApi.setState!({ ...target, state: "Doing (2)" });
++      expect(put(second.requests)?.query.get("idList")).toBe("l_doing2");
++
++      const named = fakeMove(card(2, { idList: "l_todo" }));
++      const namedApi = yield* named.tracker;
++      yield* namedApi.setState!({ ...target, state: "Archived (2)" });
++      expect(put(named.requests)?.query.get("idList")).toBe("l_archived");
++      expect(put(named.requests)?.query.get("closed")).toBe("false");
++    }),
++  );
++
++  it.effect("refuses unknown states and cross-board cards, and no-ops in place", () =>
++    Effect.gen(function* () {
++      const unknown = fakeMove(card(2, { idList: "l_done" }));
++      const unknownApi = yield* unknown.tracker;
++      const error = yield* unknownApi.setState!({ ...target, state: "Nope" }).pipe(Effect.flip);
++      expect(error.detail).toContain('Unknown state "Nope"');
++      expect(error.detail).toContain("Archived");
++      expect(put(unknown.requests)).toBeUndefined();
++
++      const foreign = fakeMove({ ...card(2, { idList: "l_done" }), idBoard: "board_other" });
++      const foreignApi = yield* foreign.tracker;
++      const crossBoard = yield* foreignApi.setState!({ ...target, state: "To Do" }).pipe(
++        Effect.flip,
++      );
++      expect(crossBoard.detail).toContain("different Trello board");
++      expect(put(foreign.requests)).toBeUndefined();
++
++      const placed = fakeMove(card(1, { idList: "l_todo" }));
++      const placedApi = yield* placed.tracker;
++      yield* placedApi.setState!({ ...target, key: "short001", state: "To Do" });
++      expect(placed.requests.some((request) => request.method === "PUT")).toBe(false);
++    }),
++  );
++
++  it.effect("reads its own moves back: setState invalidates the cached board", () =>
++    Effect.gen(function* () {
++      const before = card(2, { idList: "l_done" });
++      const after = { ...before, idList: "l_todo" };
++      let boardCards: ReadonlyArray<unknown> = [before];
++      const { tracker, requests } = fakeTrello({
++        "GET /1/cards/short002": () => before,
++        "GET /1/boards/board_1": () => ({ ...baseBoard(), cards: boardCards }),
++        "PUT /1/cards/short002": () => after,
++      });
++      const api = yield* tracker;
++      yield* api.listIssues({ ...input, state: "all", limit: 10 });
++      yield* api.setState!({ ...target, state: "To Do" });
++      boardCards = [after];
++      const page = yield* api.listIssues({ ...input, state: "all", limit: 10 });
++      expect(page.items.find((issue) => issue.key === "short002")?.state).toEqual({
++        category: "open",
++        name: "To Do",
++      });
++      expect(requests.filter((request) => request.path === "/1/boards/board_1")).toHaveLength(2);
++    }),
++  );
++});
++
++describe("TrelloIssueTracker.listCandidates", () => {
++  const board = () => ({
++    ...baseBoard(),
++    labels: [
++      BUG,
++      { id: "label_red", name: "", color: "red", idBoard: "board_1" },
++      { id: "label_plain", name: null, color: "blue", idBoard: "board_1" },
++      URGENT,
++      { id: "label_bug2", name: "bug", color: "orange", idBoard: "board_1" },
++    ],
++  });
++
++  it.effect("offers named labels and board members, color-only labels excluded", () =>
++    Effect.gen(function* () {
++      const { tracker, requests } = fakeTrello({ "GET /1/boards/board_1": () => board() });
++      const api = yield* tracker;
++      const scope = { cwd: input.cwd, host: input.host, scope: input.scope };
++      const candidates = yield* api.listCandidates!(scope);
++      expect(candidates).toEqual({
++        labels: [
++          { name: "bug", color: null, description: null },
++          { name: "urgent", color: null, description: null },
++          { name: "bug", color: null, description: null },
++        ],
++        assignees: [
++          { login: "julius", name: "Julius Marminge", avatarUrl: null, id: "m_julius" },
++          { login: "theo", name: "Theo Browne", avatarUrl: null, id: "m_theo" },
++        ],
++        assigneeSearch: false,
++        truncated: false,
++      });
++      // A second picker read reuses the cached board instead of asking Trello again.
++      yield* api.listCandidates!(scope);
++      expect(requests.filter((request) => request.path === "/1/boards/board_1")).toHaveLength(1);
++    }),
++  );
++
++  it.effect("filters labels and members by the query, case-insensitively", () =>
++    Effect.gen(function* () {
++      const { tracker } = fakeTrello({ "GET /1/boards/board_1": () => board() });
++      const api = yield* tracker;
++      const scope = { cwd: input.cwd, host: input.host, scope: input.scope };
++      const byPerson = yield* api.listCandidates!({ ...scope, query: "THE" });
++      expect(byPerson.labels).toEqual([]);
++      expect(byPerson.assignees.map((assignee) => assignee.login)).toEqual(["theo"]);
++
++      const byLabel = yield* api.listCandidates!({ ...scope, query: "BUG" });
++      expect(byLabel.labels.map((label) => label.name)).toEqual(["bug", "bug"]);
++      expect(byLabel.assignees).toEqual([]);
++    }),
++  );
++});
++
++describe("TrelloIssueTracker probe and scope errors", () => {
++  it.effect("probes a new credential into account, workspace and board scopes", () =>
++    Effect.gen(function* () {
++      const { tracker, requests } = fakeTrello(
++        {
++          "GET /1/members/me": () => JULIUS,
++          "GET /1/members/me/boards": () => [
++            { id: "board_1", name: "Work", closed: false },
++            { id: "board_2", name: "Personal", closed: false },
++          ],
++        },
++        null,
++      );
++      const api = yield* tracker;
++      const probe = yield* api.probeCredential({
++        token: "tok_new",
++        fields: { key: "key_new" },
++      });
++      expect(probe).toEqual({
++        account: "julius",
++        workspace: "trello.com",
++        scopes: [
++          { key: "board_1", name: "Work" },
++          { key: "board_2", name: "Personal" },
++        ],
++      });
++      expect(new Set(requests.map((request) => request.authorization))).toEqual(
++        new Set(['OAuth oauth_consumer_key="key_new", oauth_token="tok_new"']),
++      );
++    }),
++  );
++
++  it.effect("reports a gone board as not-found, not as an empty scope", () =>
++    Effect.gen(function* () {
++      const { tracker } = fakeTrello({
++        "GET /1/boards/board_1": () =>
++          new Response("The requested resource was not found.", { status: 404 }),
++      });
++      const api = yield* tracker;
++      const error = yield* api.listIssues(input).pipe(Effect.flip);
++      expect(error.reason).toBe("not-found");
++      expect(error.detail).toContain("not found");
++    }),
++  );
++
++  it.effect("reads an archived card whose payload omits dateClosed as closedAt null", () =>
++    Effect.gen(function* () {
++      const { tracker } = fakeTrello({
++        "GET /1/cards/short004": () => card(4, { idList: "l_doing", closed: true, actions: [] }),
++        "GET /1/boards/board_1": () => baseBoard(),
++        "GET /1/members/me": () => JULIUS,
++      });
++      const api = yield* tracker;
++      const detail = yield* api.getIssue({ ...input, key: "short004" });
++      expect(detail.state).toEqual({
++        category: "closed",
++        name: "Archived",
++        closeReason: "archived",
++      });
++      expect(detail.closedAt).toBeNull();
++    }),
++  );
++
++  it.effect("surfaces a closed board's refusal on update, once", () =>
++    Effect.gen(function* () {
++      const { tracker, requests } = fakeTrello({
++        "GET /1/cards/short002": () => card(2, { idList: "l_done" }),
++        "GET /1/boards/board_1": () => baseBoard(),
++        "PUT /1/cards/short002": () =>
++          new Response("Closed boards cannot be edited.", { status: 409 }),
++      });
++      const api = yield* tracker;
++      const error = yield* api.update!({
++        cwd: input.cwd,
++        host: input.host,
++        scope: "board_1",
++        key: "short002",
++        title: "X",
++      }).pipe(Effect.flip);
++      expect(error.reason).toBe("failed");
++      expect(error.detail).toBe("Closed boards cannot be edited.");
++      expect(requests.filter((request) => request.method === "PUT")).toHaveLength(1);
++    }),
++  );
++});
+diff --git a/packages/issue-tracker-trello/src/server/TrelloIssueTracker.ts b/packages/issue-tracker-trello/src/server/TrelloIssueTracker.ts
+new file mode 100644
+index 0000000000..536540124f
+--- /dev/null
++++ b/packages/issue-tracker-trello/src/server/TrelloIssueTracker.ts
+@@ -0,0 +1,612 @@
++/**
++ * Trello as an issue tracker. A scope is a board id, an issue is a card named by its shortLink,
++ * and a board's lists are the card states (an archived card is its own closed "Archived" state).
++ * Listing and reading reuse one cached board read; older comments page backwards through actions.
++ */
++import * as Cache from "effect/Cache";
++import * as DateTime from "effect/DateTime";
++import * as Duration from "effect/Duration";
++import * as Effect from "effect/Effect";
++import * as Exit from "effect/Exit";
++import {
++  type IssueActor,
++  type IssueCapabilities,
++  type IssueComment,
++  type IssueState,
++  type IssueViewerPermissions,
++  type StandaloneIssueTrackerDescriptor,
++} from "@t3tools/contracts";
++import type {
++  StandaloneIssueTrackerApi,
++  TrackerIssueSummary,
++} from "@t3tools/source-control-core/server/IssueTracker";
++
++import * as TrelloApi from "./TrelloApi.ts";
++
++const DESCRIPTOR: StandaloneIssueTrackerDescriptor = {
++  tracker: TrelloApi.KIND,
++  displayName: "Trello",
++  host: "trello.com",
++  scopeNoun: "board",
++  credential: {
++    label: "API token",
++    helpUrl: "https://trello.com/app-key",
++    fields: [{ key: "key", label: "API key", placeholder: null }],
++  },
++  provisioning: true,
++};
++
++/** Every v1 operation wired; post-v1 features (reactions, templates, search) stay off. */
++const CAPABILITIES: IssueCapabilities = {
++  create: true,
++  edit: true,
++  comment: true,
++  labels: true,
++  assignees: true,
++  reactions: false,
++  templates: false,
++  linkedPullRequests: false,
++  events: false,
++  search: false,
++};
++
++/** Everything granted: Trello enforces board access itself and refuses writes with a message. */
++const EVERYTHING: IssueViewerPermissions = {
++  setState: true,
++  comment: true,
++  edit: true,
++  labels: true,
++  assignees: true,
++};
++
++const COMMENTS_PAGE = 50;
++
++/**
++ * The states a bridge-provisioned board starts with, mirroring a Linear team's default
++ * workflow. Done and Canceled stay open in Trello (visible columns); the binding declares
++ * them closed, so Trello's own closed flag never has to hide a column.
++ */
++const TEMPLATE_LISTS = [
++  { name: "Backlog", closedForT3: false },
++  { name: "Todo", closedForT3: false },
++  { name: "In Progress", closedForT3: false },
++  { name: "Done", closedForT3: true },
++  { name: "Canceled", closedForT3: true },
++] as const;
++
++const DEFAULT_LIST_NAME = "Todo";
++
++/** How long a board read is reused; `refresh` skips it. */
++const SNAPSHOT_TTL = Duration.seconds(10);
++
++/** The synthetic state of a card Trello archived, which is closed wherever its list stands. */
++const ARCHIVED: IssueState = { category: "closed", name: "Archived", closeReason: "archived" };
++
++/**
++ * `https://trello.com/c/<shortLink>[/<slug>]`. A card URL names no board, so the shortLink stands
++ * in as the scope until a board can be resolved from it.
++ */
++export function parseTrelloIssueUrl(url: URL) {
++  const host = url.hostname.toLowerCase();
++  if (url.protocol !== "https:" || host !== DESCRIPTOR.host) return null;
++  const [, resource, key] = url.pathname.split("/");
++  if (resource !== "c" || key === undefined || key.length === 0) return null;
++  return { host: DESCRIPTOR.host, workspace: DESCRIPTOR.host, scope: key, key };
++}
++
++/**
++ * Display names by list id, disambiguating duplicates in `pos` order. Trello allows two lists of
++ * one name, and a card's state is what the UI shows and what `setState` will be asked for, so the
++ * names must be unique. "Archived" is the archive's own state name, so a list by that name starts
++ * at "(2)".
++ */
++function listNames(lists: ReadonlyArray<TrelloApi.TrelloList>): Map<string, string> {
++  const names = new Map<string, string>();
++  const counts = new Map<string, number>();
++  for (const list of lists.toSorted((a, b) => (a.pos ?? 0) - (b.pos ?? 0))) {
++    const base = list.name;
++    const count = (counts.get(base) ?? 0) + 1;
++    counts.set(base, count);
++    names.set(
++      list.id,
++      base === ARCHIVED.name ? `${base} (${count + 1})` : count === 1 ? base : `${base} (${count})`,
++    );
++  }
++  return names;
++}
++
++/** A Trello id starts with a Mongo ObjectId's seconds, so the card's age needs no actions read. */
++function cardCreatedAt(card: TrelloApi.TrelloCard): string {
++  if (/^[0-9a-f]{8}/iu.test(card.id)) {
++    const seconds = Number.parseInt(card.id.slice(0, 8), 16);
++    if (Number.isSafeInteger(seconds))
++      return DateTime.formatIso(DateTime.makeUnsafe(seconds * 1_000));
++  }
++  return card.dateLastActivity ?? "1970-01-01T00:00:00.000Z";
++}
++
++const samePerson = (actor: IssueActor, named: string) => {
++  const wanted = named.trim().toLowerCase();
++  return actor.login.toLowerCase() === wanted || (actor.name ?? "").trim().toLowerCase() === wanted;
++};
++
++function toActor(member: TrelloApi.TrelloMember): IssueActor {
++  return {
++    login: member.username,
++    name: member.fullName?.trim() || null,
++    avatarUrl: member.avatarUrl ?? null,
++  };
++}
++
++/** What a board read gives every operation: its lists as states (plus the archive) and its members. */
++interface BoardContext {
++  readonly lists: ReadonlyArray<TrelloApi.TrelloList>;
++  readonly labels: ReadonlyArray<TrelloApi.TrelloLabel>;
++  readonly listStates: ReadonlyMap<string, IssueState>;
++  readonly states: ReadonlyArray<IssueState>;
++  readonly members: ReadonlyMap<string, TrelloApi.TrelloMember>;
++}
++
++function boardContext(
++  board: TrelloApi.TrelloBoard,
++  bindingClosedListIds: ReadonlyArray<string> = [],
++): BoardContext {
++  const lists = (board.lists ?? []).toSorted((a, b) => (a.pos ?? 0) - (b.pos ?? 0));
++  const names = listNames(lists);
++  const declaredClosed = new Set(bindingClosedListIds);
++  const listStates = new Map(
++    lists.map((list): [string, IssueState] => [
++      list.id,
++      {
++        // A list's own closed flag decides, never its name — unless the binding declares the
++        // list closed (a bridge board's Done), which Trello itself keeps open and visible.
++        category: list.closed === true || declaredClosed.has(list.id) ? "closed" : "open",
++        name: names.get(list.id)!,
++      },
++    ]),
++  );
++  return {
++    lists,
++    labels: board.labels ?? [],
++    listStates,
++    // Every list in board order, then the archive a move can always reach.
++    states: [...lists.map((list) => listStates.get(list.id)!), ARCHIVED],
++    members: new Map((board.members ?? []).map((member) => [member.id, member])),
++  };
++}
++
++function toSummary(card: TrelloApi.TrelloCard, context: BoardContext): TrackerIssueSummary {
++  const createdAt = cardCreatedAt(card);
++  return {
++    key: card.shortLink,
++    displayKey: `#${card.idShort ?? card.shortLink}`,
++    title: card.name,
++    url: card.url ?? `https://${DESCRIPTOR.host}/c/${card.shortLink}`,
++    author: null,
++    state:
++      card.closed === true
++        ? ARCHIVED
++        : (context.listStates.get(card.idList) ?? { category: "open", name: "Unknown list" }),
++    createdAt,
++    updatedAt: card.dateLastActivity ?? createdAt,
++    closedAt: card.closed === true ? (card.dateClosed ?? null) : null,
++    assignees: (card.idMembers ?? []).flatMap((id) => {
++      const member = context.members.get(id);
++      return member === undefined ? [] : [toActor(member)];
++    }),
++    labels: (card.labels ?? []).map((label) => ({
++      name: label.name?.trim() || label.color || label.id,
++      color: label.color ?? null,
++    })),
++    commentCount: card.badges?.comments ?? 0,
++  };
++}
++
++/** A `commentCard` action as a comment; Trello itself keeps no per-comment URL. */
++function toComment(action: TrelloApi.TrelloAction, cardUrl: string): IssueComment {
++  return {
++    id: action.id,
++    author: action.memberCreator == null ? null : toActor(action.memberCreator),
++    body: action.data?.text ?? "",
++    createdAt: action.date ?? "1970-01-01T00:00:00.000Z",
++    url: cardUrl,
++  };
++}
++
++/**
++ * Board label ids for the names a write carries. Names are addressed as people see them, so an
++ * unknown or duplicated name is refused rather than guessed at or created.
++ */
++const resolveLabelIds = Effect.fn("TrelloIssueTracker.resolveLabelIds")(function* (
++  operation: string,
++  names: ReadonlyArray<string>,
++  labels: ReadonlyArray<TrelloApi.TrelloLabel>,
++) {
++  const ids: string[] = [];
++  for (const name of names) {
++    const matches = labels.filter((candidate) => candidate.name?.trim() === name.trim());
++    const [only] = matches;
++    if (matches.length === 0) {
++      return yield* TrelloApi.fail(
++        operation,
++        "failed",
++        `This Trello board has no label named "${name}". Labels must already exist on the board.`,
++      );
++    }
++    if (matches.length > 1 || only === undefined) {
++      return yield* TrelloApi.fail(
++        operation,
++        "failed",
++        `The label "${name}" is ambiguous on this Trello board (${matches.length} labels share the name).`,
++      );
++    }
++    if (!ids.includes(only.id)) ids.push(only.id);
++  }
++  return ids;
++});
++
++/** Board member ids for the logins a write carries; anyone not on the board is refused by name. */
++const resolveMemberIds = Effect.fn("TrelloIssueTracker.resolveMemberIds")(function* (
++  operation: string,
++  assignees: ReadonlyArray<string>,
++  members: ReadonlyMap<string, TrelloApi.TrelloMember>,
++) {
++  const ids: string[] = [];
++  for (const assignee of assignees) {
++    const member = [...members.values()].find((candidate) =>
++      samePerson(toActor(candidate), assignee),
++    );
++    if (member === undefined) {
++      return yield* TrelloApi.fail(
++        operation,
++        "failed",
++        `"${assignee}" is not a member of this Trello board.`,
++      );
++    }
++    if (!ids.includes(member.id)) ids.push(member.id);
++  }
++  return ids;
++});
++
++export const make: Effect.Effect<StandaloneIssueTrackerApi, never, TrelloApi.TrelloApi> =
++  Effect.gen(function* () {
++    const trello = yield* TrelloApi.TrelloApi;
++
++    // One board read serves a page and the repeated reads around it; a refusal is not kept.
++    const snapshots = yield* Cache.makeWith((boardId: string) => trello.board(boardId), {
++      capacity: 16,
++      timeToLive: (exit) => (Exit.isSuccess(exit) ? SNAPSHOT_TTL : Duration.zero),
++    });
++
++    /** The card key a read or write names, by shortLink or 24-char id. */
++    const requireCardKey = (operation: string, key: string) => {
++      const trimmed = key.trim();
++      return trimmed.length === 0
++        ? Effect.fail(TrelloApi.fail(operation, "not-found", "Trello has no card by that key."))
++        : Effect.succeed(trimmed);
++    };
++
++    const api: StandaloneIssueTrackerApi = {
++      kind: TrelloApi.KIND,
++      capabilities: CAPABILITIES,
++      standalone: DESCRIPTOR,
++      parseIssueUrl: parseTrelloIssueUrl,
++
++      probeCredential: (credential) =>
++        Effect.all([trello.member(credential), trello.boards(credential)], {
++          concurrency: 2,
++        }).pipe(
++          Effect.map(([me, boards]) => ({
++            account: me.username || me.fullName?.trim() || me.id,
++            workspace: DESCRIPTOR.host,
++            scopes: boards.map((board) => ({ key: board.id, name: board.name })),
++          })),
++        ),
++
++      getViewer: () =>
++        trello.member().pipe(Effect.map((me) => me.username || me.fullName?.trim() || me.id)),
++
++      provisionScope: Effect.fn("TrelloIssueTracker.provisionScope")(function* (input) {
++        const board = yield* trello.createBoard(input.name);
++        // Sequential, so the lists land in template order; a failure midway leaves a named
++        // board the user can still bind by hand. Pos is explicit: without one, each new list
++        // lands ahead of the previous ones and the template comes out reversed.
++        const lists: TrelloApi.TrelloList[] = [];
++        for (const [index, template] of TEMPLATE_LISTS.entries()) {
++          lists.push(
++            yield* trello.createList({
++              boardId: board.id,
++              name: template.name,
++              pos: (index + 1) * 1024,
++            }),
++          );
++        }
++        const named = (name: string) => lists.find((list) => list.name === name);
++        return {
++          scope: board.id,
++          defaultListId: named(DEFAULT_LIST_NAME)?.id,
++          closedListIds: TEMPLATE_LISTS.filter((template) => template.closedForT3).flatMap(
++            (template) => {
++              const list = named(template.name);
++              return list === undefined ? [] : [list.id];
++            },
++          ),
++        };
++      }),
++
++      listIssues: Effect.fn("TrelloIssueTracker.listIssues")(function* (input) {
++        // A board read names no author or mention, and Trello has no cheap filter for either.
++        if (input.involvement !== "all" && input.involvement !== "assigned") {
++          return yield* TrelloApi.fail(
++            "listIssues",
++            "failed",
++            `Filtering Trello cards by ${input.involvement} is not supported yet.`,
++          );
++        }
++        if (input.refresh === true) yield* Cache.invalidate(snapshots, input.scope);
++        const board = yield* Cache.get(snapshots, input.scope);
++        const context = boardContext(board, input.binding?.closedListIds ?? []);
++        const summary = (card: TrelloApi.TrelloCard) => toSummary(card, context);
++
++        let rows = (board.cards ?? []).map((card) => ({ card, issue: summary(card) }));
++        if (input.involvement === "assigned") {
++          rows = rows.filter(({ issue }) =>
++            issue.assignees.some((assignee) => samePerson(assignee, input.viewer)),
++          );
++        }
++        if (input.assignee !== undefined) {
++          rows = rows.filter(({ issue }) =>
++            issue.assignees.some((assignee) => samePerson(assignee, input.assignee!)),
++          );
++        }
++        if (input.labels !== undefined && input.labels.length > 0) {
++          const wanted = input.labels;
++          rows = rows.filter(({ issue }) =>
++            wanted.every((label) => issue.labels.some((own) => own.name === label)),
++          );
++        }
++        const query = input.query?.trim().toLowerCase();
++        if (query !== undefined && query.length > 0) {
++          rows = rows.filter(({ card }) =>
++            `${card.name}\n${card.desc ?? ""}`.toLowerCase().includes(query),
++          );
++        }
++        if (input.state !== "all") {
++          rows = rows.filter(({ issue }) => issue.state.category === input.state);
++        }
++        const field = input.sort === "created" ? "createdAt" : "updatedAt";
++        rows.sort(
++          (a, b) =>
++            b.issue[field].localeCompare(a.issue[field]) || a.issue.key.localeCompare(b.issue.key),
++        );
++
++        const start =
++          input.cursor !== undefined && /^\d+$/u.test(input.cursor) ? Number(input.cursor) : 0;
++        const items = rows.slice(start, start + input.limit).map(({ issue }) => issue);
++        const end = start + items.length;
++        return { items, nextCursor: end < rows.length ? String(end) : null };
++      }),
++
++      getIssue: Effect.fn("TrelloIssueTracker.getIssue")(function* (input) {
++        const key = yield* requireCardKey("getIssue", input.key);
++        // The card and its first comment page come back in one read; the viewer rides along.
++        const [card, me] = yield* Effect.all(
++          [
++            trello.card(key, { filter: "commentCard", limit: COMMENTS_PAGE }),
++            trello.member().pipe(Effect.orElseSucceed(() => null)),
++          ],
++          { concurrency: 2 },
++        );
++        // States are the card's own board's lists, which need not be the bound scope's when a
++        // pasted card URL carried no board.
++        const context = boardContext(
++          yield* Cache.get(snapshots, card.idBoard),
++          input.binding?.closedListIds ?? [],
++        );
++        const summary = toSummary(card, context);
++        const actions = card.actions ?? [];
++        return {
++          ...summary,
++          body: card.desc ?? "",
++          viewer: me?.username || me?.fullName?.trim() || me?.id || null,
++          viewerPermissions: EVERYTHING,
++          states: context.states,
++          comments: actions.map((action) => toComment(action, summary.url)),
++          // A full page hands its oldest action on as the cursor; short of full, it is whole.
++          commentsCursor: actions.length === COMMENTS_PAGE ? (actions.at(-1)?.id ?? null) : null,
++          events: [],
++          linkedPullRequests: [],
++        };
++      }),
++
++      getComments: Effect.fn("TrelloIssueTracker.getComments")(function* (input) {
++        const key = yield* requireCardKey("getComments", input.key);
++        const actions = yield* trello.cardActions(key, {
++          filter: "commentCard",
++          limit: COMMENTS_PAGE,
++          ...(input.cursor.trim().length === 0 ? {} : { before: input.cursor }),
++        });
++        const cardUrl = `https://${DESCRIPTOR.host}/c/${key}`;
++        return {
++          comments: actions.map((action) => toComment(action, cardUrl)),
++          nextCursor: actions.length === COMMENTS_PAGE ? (actions.at(-1)?.id ?? null) : null,
++        };
++      }),
++
++      create: Effect.fn("TrelloIssueTracker.create")(function* (input) {
++        const context = boardContext(
++          yield* Cache.get(snapshots, input.scope),
++          input.binding?.closedListIds ?? [],
++        );
++        const lists = context.lists;
++        const isOpen = (list: TrelloApi.TrelloList) =>
++          context.listStates.get(list.id)?.category === "open";
++
++        // The binding's named list wins, closed or not: Trello accepts cards there and the
++        // card stays open. Without one, the first open list by convention — Backlog, then
++        // To Do/Todo, then whatever opens the board.
++        let target: TrelloApi.TrelloList | undefined;
++        const boundDefault = input.binding?.defaultListId;
++        if (boundDefault !== undefined) {
++          target = lists.find((list) => list.id === boundDefault);
++          if (target === undefined) {
++            return yield* TrelloApi.fail(
++              "create",
++              "failed",
++              "The binding's default list is not on this board; rebind the project or remove the default list.",
++            );
++          }
++        } else {
++          const open = lists.filter(isOpen);
++          for (const name of ["backlog", "to do", "todo"]) {
++            target = open.find((list) => list.name.trim().toLowerCase() === name);
++            if (target !== undefined) break;
++          }
++          target ??= open[0];
++        }
++        if (target === undefined) {
++          return yield* TrelloApi.fail(
++            "create",
++            "failed",
++            "This Trello board has no open list to file the card in.",
++          );
++        }
++
++        const labelIds = yield* resolveLabelIds("create", input.labels, context.labels);
++        const memberIds = yield* resolveMemberIds("create", input.assignees, context.members);
++
++        const created = yield* trello.createCard({
++          idList: target.id,
++          name: input.title,
++          ...(input.body.length === 0 ? {} : { desc: input.body }),
++          ...(labelIds.length === 0 ? {} : { idLabels: labelIds }),
++          ...(memberIds.length === 0 ? {} : { idMembers: memberIds }),
++        });
++        // Our own write must not hide behind the snapshot the target was resolved from.
++        yield* Cache.invalidate(snapshots, input.scope);
++        return {
++          key: created.shortLink,
++          displayKey: `#${created.idShort ?? created.shortLink}`,
++          url: created.url ?? `https://${DESCRIPTOR.host}/c/${created.shortLink}`,
++        };
++      }),
++
++      update: Effect.fn("TrelloIssueTracker.update")(function* (input) {
++        const key = yield* requireCardKey("update", input.key);
++        const card = yield* trello.card(key);
++        if (card.idBoard !== input.scope) {
++          return yield* TrelloApi.fail(
++            "update",
++            "failed",
++            `Card ${key} belongs to a different Trello board than the bound scope.`,
++          );
++        }
++        if (card.closed === true) {
++          return yield* TrelloApi.fail(
++            "update",
++            "failed",
++            "This Trello card is archived. Move it to a list to unarchive it before editing.",
++          );
++        }
++        const context = boardContext(
++          yield* Cache.get(snapshots, card.idBoard),
++          input.binding?.closedListIds ?? [],
++        );
++        const labelIds =
++          input.labels === undefined
++            ? undefined
++            : yield* resolveLabelIds("update", input.labels, context.labels);
++        const memberIds =
++          input.assignees === undefined
++            ? undefined
++            : yield* resolveMemberIds("update", input.assignees, context.members);
++        // One PUT writes the whole edit: Trello replaces idLabels/idMembers as sets, so an
++        // empty array clears them and no add/remove sequence can half-land.
++        yield* trello.updateCard(key, {
++          ...(input.title === undefined ? {} : { name: input.title }),
++          ...(input.body === undefined ? {} : { desc: input.body }),
++          ...(labelIds === undefined ? {} : { idLabels: labelIds }),
++          ...(memberIds === undefined ? {} : { idMembers: memberIds }),
++        });
++        yield* Cache.invalidate(snapshots, input.scope);
++      }),
++
++      setState: Effect.fn("TrelloIssueTracker.setState")(function* (input) {
++        const key = yield* requireCardKey("setState", input.key);
++        const card = yield* trello.card(key);
++        if (card.idBoard !== input.scope) {
++          return yield* TrelloApi.fail(
++            "setState",
++            "failed",
++            `Card ${key} belongs to a different Trello board than the bound scope.`,
++          );
++        }
++        const context = boardContext(
++          yield* Cache.get(snapshots, card.idBoard),
++          input.binding?.closedListIds ?? [],
++        );
++        const wanted = input.state;
++        const byDisplayName = new Map(
++          context.lists.map((list) => [context.listStates.get(list.id)!.name, list] as const),
++        );
++        const archiving = wanted === ARCHIVED.name && !byDisplayName.has(wanted);
++        const target = byDisplayName.get(wanted);
++        if (!archiving && target === undefined) {
++          return yield* TrelloApi.fail(
++            "setState",
++            "failed",
++            `Unknown state "${wanted}". Available states: ${context.states.map((state) => state.name).join(", ")}.`,
++          );
++        }
++        if (archiving) {
++          if (card.closed === true) return;
++          yield* trello.updateCard(key, { closed: true });
++        } else {
++          // Already there and open: nothing to do. An archived card in the same list
++          // still needs the move, because a list move alone does not unarchive it.
++          if (card.idList === target!.id && card.closed !== true) return;
++          yield* trello.updateCard(key, { idList: target!.id, closed: false });
++        }
++        yield* Cache.invalidate(snapshots, input.scope);
++      }),
++
++      comment: Effect.fn("TrelloIssueTracker.comment")(function* (input) {
++        const key = yield* requireCardKey("comment", input.key);
++        if (input.audience === "internal") {
++          return yield* TrelloApi.fail(
++            "comment",
++            "failed",
++            "Trello has no internal notes; every comment is visible on the board.",
++          );
++        }
++        yield* trello.addComment(key, input.body);
++      }),
++
++      listCandidates: Effect.fn("TrelloIssueTracker.listCandidates")(function* (input) {
++        const context = boardContext(
++          yield* Cache.get(snapshots, input.scope),
++          input.binding?.closedListIds ?? [],
++        );
++        const query = input.query?.trim().toLowerCase();
++        const matches = (value: string) =>
++          query === undefined || value.toLowerCase().includes(query);
++        return {
++          // Color-only labels have no name to address them by, so they are not offered.
++          // Trello colors are names, never hex; reporting null until a hex mapping exists.
++          labels: context.labels.flatMap((label) => {
++            const name = label.name?.trim();
++            return name && matches(name) ? [{ name, color: null, description: null }] : [];
++          }),
++          assignees: [...context.members.values()].flatMap((member) => {
++            const actor = toActor(member);
++            return matches(actor.login) || (actor.name !== null && matches(actor.name))
++              ? [{ ...actor, id: member.id }]
++              : [];
++          }),
++          assigneeSearch: false,
++          truncated: false,
++        };
++      }),
++    };
++    return api;
++  });
+diff --git a/packages/issue-tracker-trello/src/server/driver.ts b/packages/issue-tracker-trello/src/server/driver.ts
+new file mode 100644
+index 0000000000..215dfcbae2
+--- /dev/null
++++ b/packages/issue-tracker-trello/src/server/driver.ts
+@@ -0,0 +1,12 @@
++import * as Effect from "effect/Effect";
++
++import * as TrelloApi from "./TrelloApi.ts";
++import * as TrelloIssueTracker from "./TrelloIssueTracker.ts";
++
++/**
++ * The Trello tracker over its own REST client. Needs the platform HttpClient, and the server's
++ * `IssueTrackerHost` for the API key and token saved in Settings.
++ */
++export const make = TrelloIssueTracker.make.pipe(
++  Effect.provideServiceEffect(TrelloApi.TrelloApi, TrelloApi.make),
++);
+diff --git a/packages/issue-tracker-trello/tsconfig.json b/packages/issue-tracker-trello/tsconfig.json
+new file mode 100644
+index 0000000000..374bac5520
+--- /dev/null
++++ b/packages/issue-tracker-trello/tsconfig.json
+@@ -0,0 +1,7 @@
++{
++  "extends": "../../tsconfig.base.json",
++  "compilerOptions": {
++    "types": ["node"]
++  },
++  "include": ["src"]
++}
+diff --git a/packages/source-control-core/src/server/IssueTracker.ts b/packages/source-control-core/src/server/IssueTracker.ts
+index d8fc5f2186..8ceef5a16f 100644
+--- a/packages/source-control-core/src/server/IssueTracker.ts
++++ b/packages/source-control-core/src/server/IssueTracker.ts
+@@ -22,6 +22,7 @@ import type {
+   IssueSummary,
+   IssueTemplateList,
+   IssueTrackerKind,
++  IssueTrackerProjectBinding,
+   IssueTrackerScope,
+   IssueViewerPermissions,
+   StandaloneIssueTrackerDescriptor,
+@@ -65,6 +66,11 @@ export interface IssueScopeTarget {
+   readonly cwd: string;
+   readonly host: string;
+   readonly scope: string;
++  /**
++   * The standalone binding this scope was read through, for trackers whose binding carries
++   * hints beyond the scope itself (Trello's default and closed lists). Absent for git hosts.
++   */
++  readonly binding?: IssueTrackerProjectBinding | undefined;
+ }
+ 
+ export interface IssueTarget extends IssueScopeTarget {
+@@ -240,6 +246,19 @@ export interface StandaloneIssueTrackerApi extends IssueTrackerApi {
+     },
+     IssueTrackerError
+   >;
++  /**
++   * Creates a fresh scope with template states and names the binding hints it should be bound
++   * with. Only present when the descriptor says `provisioning`; called as the account the
++   * Settings action named, through the stored credential.
++   */
++  readonly provisionScope?: (input: { readonly name: string }) => Effect.Effect<
++    {
++      readonly scope: string;
++      readonly defaultListId?: string | undefined;
++      readonly closedListIds?: ReadonlyArray<string> | undefined;
++    },
++    IssueTrackerError
++  >;
+ }
+ 
+ export function isStandaloneIssueTracker(api: IssueTrackerApi): api is StandaloneIssueTrackerApi {
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 87c036762c..9cb6388744 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -1113,6 +1113,9 @@ importers:
+       '@t3tools/issue-tracker-linear':
+         specifier: workspace:*
+         version: link:../../packages/issue-tracker-linear
++      '@t3tools/issue-tracker-trello':
++        specifier: workspace:*
++        version: link:../../packages/issue-tracker-trello
+       '@t3tools/provider-acp':
+         specifier: workspace:*
+         version: link:../../packages/provider-acp
+@@ -1981,6 +1984,28 @@ importers:
+         specifier: 1.9.0
+         version: 1.9.0(@astrojs/compiler-rs@0.5.1)(@types/node@24.12.4)(@vitest/browser-playwright@5.1.2)(@vitest/ui@5.1.2)(@volar/typescript@2.4.28(typescript@6.0.3))(esbuild@0.28.2)(jiti@2.7.0)(jsdom@30.1.0(@noble/hashes@1.8.0))(playwright@1.64.1)(terser@5.48.0)(typescript@6.0.3)(yaml@2.9.0)
+ 
++  packages/issue-tracker-trello:
++    dependencies:
++      '@t3tools/contracts':
++        specifier: workspace:*
++        version: link:../contracts
++      '@t3tools/source-control-core':
++        specifier: workspace:*
++        version: link:../source-control-core
++      effect:
++        specifier: 4.2.0
++        version: 4.2.0(patch_hash=15c9b2ba13f36064f7632ed935b162b6be2d9ac11b85ad81bcd5cef3b667e8ca)
++    devDependencies:
++      '@effect/vitest':
++        specifier: 4.2.0
++        version: 4.2.0(patch_hash=ad2db0b4df808cf52800fb8320afbf7b7a008b16c9c5e3d19c97c489581b20c0)(@astrojs/compiler-rs@0.5.1)(@types/node@24.12.4)(@vitest/browser-playwright@5.1.2)(@vitest/ui@5.1.2)(@volar/typescript@2.4.28(typescript@6.0.3))(effect@4.2.0(patch_hash=15c9b2ba13f36064f7632ed935b162b6be2d9ac11b85ad81bcd5cef3b667e8ca))(esbuild@0.28.2)(jiti@2.7.0)(jsdom@30.1.0(@noble/hashes@1.8.0))(playwright@1.64.1)(terser@5.48.0)(typescript@6.0.3)(yaml@2.9.0)
++      '@types/node':
++        specifier: 24.12.4
++        version: 24.12.4
++      vite-plus:
++        specifier: 1.9.0
++        version: 1.9.0(@astrojs/compiler-rs@0.5.1)(@types/node@24.12.4)(@vitest/browser-playwright@5.1.2)(@vitest/ui@5.1.2)(@volar/typescript@2.4.28(typescript@6.0.3))(esbuild@0.28.2)(jiti@2.7.0)(jsdom@30.1.0(@noble/hashes@1.8.0))(playwright@1.64.1)(terser@5.48.0)(typescript@6.0.3)(yaml@2.9.0)
++
+   packages/provider-acp:
+     dependencies:
+       '@t3tools/contracts':
