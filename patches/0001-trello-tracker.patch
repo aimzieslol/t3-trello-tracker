@@ -1,23 +1,164 @@
 diff --git a/apps/mobile-nitro/src/features/settings/SourceControlScreens.tsx b/apps/mobile-nitro/src/features/settings/SourceControlScreens.tsx
-index 751f51e58c..5968a7b6db 100644
+index 751f51e58c..6d7d345fd4 100644
 --- a/apps/mobile-nitro/src/features/settings/SourceControlScreens.tsx
 +++ b/apps/mobile-nitro/src/features/settings/SourceControlScreens.tsx
-@@ -1013,6 +1013,8 @@ function IssueTrackerProjectsSection(props: {
+@@ -25,6 +25,7 @@ import {
+ import {
+   AuthSettingsWriteScope,
+   type EnvironmentId,
++  type IssueTrackerBoardSuggestion,
+   type IssueTrackerConnection,
+   type IssueTrackerConnectionList,
+   type ProjectId,
+@@ -41,7 +42,8 @@ import { Image, Text, TextInput, View } from "nitro-ui-renderer";
+ import { m as mNow, useMessages } from "../../i18n/messages.ts";
+ import { copyText, openUrl } from "../../platform/native.ts";
+ import type { SettingsRoutes } from "../../routes.ts";
+-import { commandError, formatQueryError } from "../../state/forge.ts";
++import { commandError, formatQueryError, issues as issueAtoms } from "../../state/forge.ts";
++import { useOptionalAtomValue } from "../../state/optionalAtom.ts";
+ import { appAtomRegistry } from "../../state/registry.ts";
+ import { serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
+ import { issueTrackerEnvironment, sourceControlEnvironment } from "../../state/sourceControl.ts";
+@@ -858,11 +860,12 @@ export function IssueTrackerScreen() {
+         tracker={tracker}
+         disabled={disabled}
+       />
+-      {usable && hasIssueTrackerTeams(tracker, bindings) ? (
++      {usable && (hasIssueTrackerTeams(tracker, bindings) || tracker.provisioning === true) ? (
+         <IssueTrackerProjectsSection
+           environmentId={environmentId}
+           tracker={tracker}
+           bindings={bindings}
++          trelloSuggestions={query.data?.trelloSuggestions}
+           refreshing={query.isPending}
+           refreshFailed={query.error !== null}
+           disabled={disabled}
+@@ -1001,45 +1004,157 @@ function IssueTrackerProjectsSection(props: {
+   readonly environmentId: EnvironmentId;
+   readonly tracker: IssueTrackerConnection;
+   readonly bindings: IssueTrackerConnectionList["bindings"];
++  readonly trelloSuggestions?: IssueTrackerConnectionList["trelloSuggestions"];
+   readonly refreshing: boolean;
+   readonly refreshFailed: boolean;
+   readonly disabled: boolean;
+ }) {
+-  const theme = useTheme();
+   const m = useMessages();
+   const { environmentId, tracker } = props;
+   const projects = useAtomValue(environmentProjects.projectsAtom).filter(
+     (project) => project.environmentId === environmentId,
    );
-   const [picks, setPicks] = useState<Partial<Record<ProjectId, ReadonlyArray<string>>>>({});
+-  const [picks, setPicks] = useState<Partial<Record<ProjectId, ReadonlyArray<string>>>>({});
++  return (
++    <GroupedSection
++      title={m(msg("Projects"))}
++      footer={m(
++        msg`Pick one or more ${{ tracker: tracker.displayName }} ${{ scope: tracker.scopeNoun }}s for each project. Their issues list beside the repository's own, and agents file new issues in the first one unless asked for another.`,
++      )}
++    >
++      {projects.map((project) => (
++        <IssueTrackerProjectRow
++          key={project.id}
++          environmentId={environmentId}
++          tracker={tracker}
++          project={project}
++          binding={props.bindings[project.id]}
++          suggestion={props.trelloSuggestions?.[project.id]}
++          refreshing={props.refreshing}
++          refreshFailed={props.refreshFailed}
++          disabled={props.disabled}
++        />
++      ))}
++    </GroupedSection>
++  );
++}
++
++function IssueTrackerProjectRow(props: {
++  readonly environmentId: EnvironmentId;
++  readonly tracker: IssueTrackerConnection;
++  readonly project: { readonly id: ProjectId; readonly title: string };
++  readonly binding: IssueTrackerConnectionList["bindings"][ProjectId] | undefined;
++  readonly suggestion: IssueTrackerBoardSuggestion | undefined;
++  readonly refreshing: boolean;
++  readonly refreshFailed: boolean;
++  readonly disabled: boolean;
++}) {
++  const theme = useTheme();
++  const m = useMessages();
++  const { environmentId, tracker, project } = props;
++  const [pick, setPick] = useState<ReadonlyArray<string> | undefined>(undefined);
    const [saving, setSaving] = useState(false);
-+  const [creating, setCreating] = useState<ProjectId | null>(null);
+-  const held = Object.values(picks).some((scopes) => scopes !== undefined);
+-  if (held && !saving && !props.refreshing && !props.refreshFailed) setPicks({});
++  const [creating, setCreating] = useState(false);
 +  const [failure, setFailure] = useState<string | null>(null);
-   const held = Object.values(picks).some((scopes) => scopes !== undefined);
-   if (held && !saving && !props.refreshing && !props.refreshFailed) setPicks({});
++  const held = pick !== undefined;
++  if (held && !saving && !props.refreshing && !props.refreshFailed) setPick(undefined);
    const busy = saving || (held && props.refreshing);
-@@ -1036,8 +1038,34 @@ function IssueTrackerProjectsSection(props: {
-     if (result._tag !== "Success") setPicks((current) => ({ ...current, [projectId]: before }));
+-  const bound = (projectId: ProjectId) =>
+-    picks[projectId] ?? boundIssueTrackerScopes(tracker, props.bindings[projectId]);
+-  const change = async (projectId: ProjectId, scopes: ReadonlyArray<string>) => {
++  const value = pick ?? boundIssueTrackerScopes(tracker, props.binding);
++  const locked = props.disabled || busy;
++  const primaryScope = value[0];
++  const candidatesResult = useOptionalAtomValue(
++    primaryScope === undefined
++      ? null
++      : issueAtoms.candidates({
++          environmentId,
++          input: { projectId: project.id, tracker: tracker.tracker, scope: primaryScope },
++        }),
++  );
++  const lists =
++    candidatesResult === null
++      ? undefined
++      : AsyncResult.getOrElse(candidatesResult, () => null)?.lists;
++  const ownBinding =
++    props.binding?.tracker === tracker.tracker && props.binding.accountId === tracker.accountId
++      ? props.binding
++      : undefined;
++  const defaultListId = ownBinding?.defaultListId;
++  const resolvedSuggestion =
++    props.suggestion?.boardId !== undefined &&
++    tracker.scopes.some((scope) => scope.key === props.suggestion?.boardId)
++      ? props.suggestion.boardId
++      : props.suggestion?.boardName !== undefined &&
++          tracker.scopes.filter((scope) => scope.name === props.suggestion?.boardName).length === 1
++        ? tracker.scopes.find((scope) => scope.name === props.suggestion?.boardName)!.key
++        : undefined;
++
++  const change = async (scopes: ReadonlyArray<string>) => {
+     if (props.disabled || busy) return;
+-    const binding = issueTrackerBindingFor(tracker, bound(projectId), scopes);
+-    const before = picks[projectId];
++    const binding = issueTrackerBindingFor(tracker, value, scopes);
++    const before = pick;
+     setSaving(true);
+-    setPicks((current) => ({
+-      ...current,
+-      [projectId]: boundIssueTrackerScopes(tracker, binding ?? undefined),
+-    }));
++    setPick(boundIssueTrackerScopes(tracker, binding ?? undefined));
+     const result = await runAtomCommand(
+       appAtomRegistry,
+       issueTrackerEnvironment.bindProject,
+-      { environmentId, input: issueTrackerBindInput(projectId, tracker, binding) },
++      { environmentId, input: issueTrackerBindInput(project.id, tracker, binding) },
+       { label: `bind project to ${tracker.displayName}` },
+     );
+-    if (result._tag !== "Success") setPicks((current) => ({ ...current, [projectId]: before }));
++    if (result._tag !== "Success") setPick(before);
      setSaving(false);
    };
-+  const createBoard = async (project: { readonly id: ProjectId; readonly title: string }) => {
-+    if (props.disabled || busy || creating !== null) return;
-+    setCreating(project.id);
+-  const locked = props.disabled || busy;
+-  const rows = projects.map((project) => {
+-    // A project bound to another tracker or account keeps that binding; this row shows it unbound.
+-    const value = bound(project.id);
++
++  const createBoard = async () => {
++    if (props.disabled || busy || creating) return;
++    setCreating(true);
 +    setFailure(null);
 +    const result = await runAtomCommand(
 +      appAtomRegistry,
@@ -33,7 +174,7 @@ index 751f51e58c..5968a7b6db 100644
 +      },
 +      { label: `create ${tracker.scopeNoun} for ${tracker.displayName}` },
 +    );
-+    setCreating(null);
++    setCreating(false);
 +    if (result._tag !== "Success") {
 +      setFailure(
 +        issueTrackerConnectFailure(squashAtomCommandFailure(result)) ??
@@ -41,57 +182,199 @@ index 751f51e58c..5968a7b6db 100644
 +      );
 +    }
 +  };
-   const locked = props.disabled || busy;
--  const rows = projects.map((project) => {
-+  const rows = projects.flatMap((project) => {
-     // A project bound to another tracker or account keeps that binding; this row shows it unbound.
-     const value = bound(project.id);
++
++  const setDefaultList = async (listId: string) => {
++    if (props.disabled || busy) return;
++    const base = issueTrackerBindingFor(tracker, value, value);
++    if (base === null) return;
++    setSaving(true);
++    setFailure(null);
++    const result = await runAtomCommand(
++      appAtomRegistry,
++      issueTrackerEnvironment.bindProject,
++      {
++        environmentId,
++        input: issueTrackerBindInput(project.id, tracker, { ...base, defaultListId: listId }),
++      },
++      { label: `bind project to ${tracker.displayName}` },
++    );
++    setSaving(false);
++    if (result._tag !== "Success") {
++      setFailure(
++        issueTrackerConnectFailure(squashAtomCommandFailure(result)) ??
++          m(msg("The request failed.")),
++      );
++    }
++  };
++
++  const pickScope = () => {
      const options = [
-@@ -1068,7 +1096,7 @@ function IssueTrackerProjectsSection(props: {
-               : [...value, key],
-         );
-       });
+       { key: UNBOUND, title: m(msg("Not bound")), selected: value.length === 0 },
+       ...issueTrackerScopeOptions(tracker, value)
+@@ -1050,27 +1165,42 @@ function IssueTrackerProjectsSection(props: {
+           selected: value.includes(scope.key),
+         })),
+     ];
+-    const pick = () =>
+-      void chooseOption(
+-        m(
+-          msg`${{ tracker: tracker.displayName }} ${{ scope: tracker.scopeNoun }} for ${{ project: project.title }}`,
+-        ),
+-        options,
+-      ).then((index) => {
+-        const key = options[index]?.key;
+-        if (key === undefined) return;
+-        void change(
+-          project.id,
+-          key === UNBOUND
+-            ? []
+-            : value.includes(key)
+-              ? value.filter((scope) => scope !== key)
+-              : [...value, key],
+-        );
+-      });
 -    return (
-+    const row = (
++    void chooseOption(
++      m(
++        msg`${{ tracker: tracker.displayName }} ${{ scope: tracker.scopeNoun }} for ${{ project: project.title }}`,
++      ),
++      options,
++    ).then((index) => {
++      const key = options[index]?.key;
++      if (key === undefined) return;
++      void change(
++        key === UNBOUND
++          ? []
++          : value.includes(key)
++            ? value.filter((scope) => scope !== key)
++            : [...value, key],
++      );
++    });
++  };
++
++  const pickDefaultList = () => {
++    if (lists === undefined) return;
++    void chooseOption(
++      m(msg`Default list for ${{ project: project.title }}`),
++      lists.map((list) => ({
++        key: list.id,
++        title: list.name,
++        selected: list.id === defaultListId,
++      })),
++    ).then((index) => {
++      const id = lists[index]?.id;
++      if (id !== undefined) void setDefaultList(id);
++    });
++  };
++
++  return (
++    <>
        <GroupedRow
-         key={project.id}
+-        key={project.id}
          icon="folder"
-@@ -1083,6 +1111,22 @@ function IssueTrackerProjectsSection(props: {
-         {...(locked ? { tint: theme.tertiary } : { onPress: pick, chevron: true })}
+         title={project.title}
+         detail={
+@@ -1080,18 +1210,44 @@ function IssueTrackerProjectsSection(props: {
+                 .map((key) => tracker.scopes.find((scope) => scope.key === key)?.name ?? key)
+                 .join(", ")
+         }
+-        {...(locked ? { tint: theme.tertiary } : { onPress: pick, chevron: true })}
++        {...(locked ? { tint: theme.tertiary } : { onPress: pickScope, chevron: true })}
        />
-     );
-+    if (tracker.provisioning !== true) return [row];
-+    return [
-+      row,
-+      <GroupedRow
-+        key={`${project.id}-create-board`}
-+        icon="plus"
-+        title={
-+          creating === project.id
-+            ? m(msg("Creating…"))
-+            : m(msg`Create ${{ scope: tracker.scopeNoun }}`)
-+        }
-+        {...(locked || creating !== null
-+          ? { tint: theme.tertiary }
-+          : { onPress: () => void createBoard(project) })}
-+      />,
-+    ];
-   });
-   return (
-     <GroupedSection
-@@ -1092,6 +1136,7 @@ function IssueTrackerProjectsSection(props: {
-       )}
-     >
-       {rows}
+-    );
+-  });
+-  return (
+-    <GroupedSection
+-      title={m(msg("Projects"))}
+-      footer={m(
+-        msg`Pick one or more ${{ tracker: tracker.displayName }} ${{ scope: tracker.scopeNoun }}s for each project. Their issues list beside the repository's own, and agents file new issues in the first one unless asked for another.`,
+-      )}
+-    >
+-      {rows}
+-    </GroupedSection>
++      {tracker.provisioning === true ? (
++        <GroupedRow
++          icon="plus"
++          title={creating ? m(msg("Creating…")) : m(msg`Create ${{ scope: tracker.scopeNoun }}`)}
++          {...(locked || creating
++            ? { tint: theme.tertiary }
++            : { onPress: () => void createBoard() })}
++        />
++      ) : null}
++      {lists !== undefined && lists.length > 0 ? (
++        <GroupedRow
++          icon="list.bullet"
++          title={m(msg("Default list"))}
++          detail={lists.find((list) => list.id === defaultListId)?.name ?? m(msg("Automatic"))}
++          {...(locked ? { tint: theme.tertiary } : { onPress: pickDefaultList, chevron: true })}
++        />
++      ) : null}
++      {props.suggestion !== undefined &&
++      resolvedSuggestion !== undefined &&
++      !value.includes(resolvedSuggestion) ? (
++        <GroupedRow
++          icon="link"
++          title={m(msg("Use board from t3.json"))}
++          {...(locked
++            ? { tint: theme.tertiary }
++            : { onPress: () => void change([resolvedSuggestion]) })}
++        />
++      ) : null}
++      {props.suggestion !== undefined && resolvedSuggestion === undefined ? (
++        <GroupedRow
++          icon="info.circle"
++          title={m(msg("Board from t3.json is not on this account"))}
++          tint={theme.tertiary}
++        />
++      ) : null}
 +      {failure ? <Note tone="danger">{failure}</Note> : null}
-     </GroupedSection>
++    </>
    );
  }
+diff --git a/apps/mobile/src/features/settings/SettingsSourceControlDetailRouteScreens.tsx b/apps/mobile/src/features/settings/SettingsSourceControlDetailRouteScreens.tsx
+index 6adfa3fc0d..ce50e42ac3 100644
+--- a/apps/mobile/src/features/settings/SettingsSourceControlDetailRouteScreens.tsx
++++ b/apps/mobile/src/features/settings/SettingsSourceControlDetailRouteScreens.tsx
+@@ -207,7 +207,9 @@ export function SettingsIssueTrackerRouteScreen({
+               disabled={disabled}
+             />
+           </SettingsSection>
+-          {usable && hasIssueTrackerTeams(tracker, issueTrackerBindings(query.data)) ? (
++          {usable &&
++          (hasIssueTrackerTeams(tracker, issueTrackerBindings(query.data)) ||
++            tracker.provisioning === true) ? (
+             <SettingsSection
+               title={gt`Projects`}
+               footer={gt`Pick one or more ${{ tracker: tracker.displayName }} ${{ scope: tracker.scopeNoun }}s for each project. Their issues list beside the repository's own, and agents file new issues in the first one unless asked for another.`}
+@@ -216,6 +218,7 @@ export function SettingsIssueTrackerRouteScreen({
+                 environmentId={environmentId}
+                 tracker={tracker}
+                 bindings={issueTrackerBindings(query.data)}
++                trelloSuggestions={query.data?.trelloSuggestions}
+                 refreshing={query.isPending}
+                 refreshFailed={query.error !== null}
+                 disabled={disabled}
 diff --git a/apps/mobile/src/features/settings/components/IssueTrackerSection.tsx b/apps/mobile/src/features/settings/components/IssueTrackerSection.tsx
-index 78b6e61b4d..a29ec5d363 100644
+index 78b6e61b4d..81bd172a38 100644
 --- a/apps/mobile/src/features/settings/components/IssueTrackerSection.tsx
 +++ b/apps/mobile/src/features/settings/components/IssueTrackerSection.tsx
-@@ -52,6 +52,10 @@ const TRACKER_MARKS: Partial<Record<string, { readonly box: number; readonly pat
+@@ -10,6 +10,7 @@ import {
+ import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+ import type {
+   EnvironmentId,
++  IssueTrackerBoardSuggestion,
+   IssueTrackerConnection,
+   IssueTrackerConnectionList,
+   ProjectId,
+@@ -29,6 +30,7 @@ import { Button } from "../../../components/ui/Button";
+ import { Menu } from "../../../components/ui/Menu";
+ import { SecretTextInput } from "../../../components/ui/SecretTextInput";
+ import { useProjects } from "../../../state/entities";
++import { issueEnvironment } from "../../../state/issues";
+ import { issueTrackerEnvironment } from "../../../state/issueTrackers";
+ import { useEnvironmentQuery } from "../../../state/query";
+ import { useAtomCommand } from "../../../state/use-atom-command";
+@@ -52,6 +54,10 @@ const TRACKER_MARKS: Partial<Record<string, { readonly box: number; readonly pat
      box: 100,
      path: "M1.225 61.523c-.222-.949.908-1.546 1.597-.857l36.512 36.512c.69.69.092 1.82-.857 1.597C20.15 94.612 5.388 79.85 1.225 61.523ZM.002 46.889a.99.99 0 0 0 .29.76l52.062 52.061a.99.99 0 0 0 .76.29c2.765-.169 5.47-.559 8.1-1.152.75-.169 1.014-1.084.47-1.63L2.784 38.32c-.545-.545-1.46-.28-1.63.47A50.229 50.229 0 0 0 .002 46.89ZM4.472 29.34a.99.99 0 0 0 .208 1.104l64.878 64.877a.99.99 0 0 0 1.104.208 50.293 50.293 0 0 0 5.807-3.132.99.99 0 0 0 .154-1.53L9.135 23.38a.99.99 0 0 0-1.53.154 50.29 50.29 0 0 0-3.132 5.807ZM12.293 18.229c-.309-.309-.334-.803-.045-1.13C21.376 6.626 34.637 0 49.45 0 76.869 0 99.1 22.231 99.1 49.65c0 14.813-6.626 28.074-17.099 37.202-.327.29-.821.264-1.13-.045L12.293 18.23Z",
    },
@@ -102,32 +385,127 @@ index 78b6e61b4d..a29ec5d363 100644
  };
  
  /**
-@@ -277,9 +281,17 @@ export function IssueTrackerProjectRows(props: {
+@@ -268,53 +274,141 @@ export function IssueTrackerProjectRows(props: {
+   readonly environmentId: EnvironmentId;
+   readonly tracker: IssueTrackerConnection;
+   readonly bindings: IssueTrackerConnectionList["bindings"];
++  readonly trelloSuggestions?: IssueTrackerConnectionList["trelloSuggestions"];
++  readonly refreshing: boolean;
++  readonly refreshFailed: boolean;
++  readonly disabled: boolean;
++}) {
++  const projects = useProjects().filter((project) => project.environmentId === props.environmentId);
++  return projects.map((project) => (
++    <ProjectTrackerRow
++      key={project.id}
++      environmentId={props.environmentId}
++      tracker={props.tracker}
++      project={project}
++      binding={props.bindings[project.id]}
++      suggestion={props.trelloSuggestions?.[project.id]}
++      refreshing={props.refreshing}
++      refreshFailed={props.refreshFailed}
++      disabled={props.disabled}
++    />
++  ));
++}
++
++function ProjectTrackerRow(props: {
++  readonly environmentId: EnvironmentId;
++  readonly tracker: IssueTrackerConnection;
++  readonly project: { readonly id: ProjectId; readonly title: string };
++  readonly binding: IssueTrackerConnectionList["bindings"][ProjectId] | undefined;
++  readonly suggestion: IssueTrackerBoardSuggestion | undefined;
+   readonly refreshing: boolean;
+   readonly refreshFailed: boolean;
+   readonly disabled: boolean;
+ }) {
+   const gt = useGT();
+-  const { environmentId, tracker } = props;
++  const { environmentId, tracker, project } = props;
    const bind = useAtomCommand(issueTrackerEnvironment.bindProject, {
      label: `bind project to ${tracker.displayName}`,
    });
+-  const projects = useProjects().filter((project) => project.environmentId === environmentId);
+-  const [picks, setPicks] = useState<Partial<Record<ProjectId, ReadonlyArray<string>>>>({});
 +  const provision = useAtomCommand(issueTrackerEnvironment.provisionScope, {
 +    label: `create ${tracker.scopeNoun} for ${tracker.displayName}`,
 +  });
-   const projects = useProjects().filter((project) => project.environmentId === environmentId);
-   const [picks, setPicks] = useState<Partial<Record<ProjectId, ReadonlyArray<string>>>>({});
++  const [pick, setPick] = useState<ReadonlyArray<string> | undefined>(undefined);
    const [saving, setSaving] = useState(false);
-+  const [creating, setCreating] = useState<ProjectId | null>(null);
-+  const [failure, setFailure] = useState<{
-+    readonly projectId: ProjectId;
-+    readonly text: string;
-+  } | null>(null);
-   const held = Object.values(picks).some((scopes) => scopes !== undefined);
-   if (held && !saving && !props.refreshing && !props.refreshFailed) setPicks({});
+-  const held = Object.values(picks).some((scopes) => scopes !== undefined);
+-  if (held && !saving && !props.refreshing && !props.refreshFailed) setPicks({});
++  const [creating, setCreating] = useState(false);
++  const [failure, setFailure] = useState<string | null>(null);
++  const held = pick !== undefined;
++  if (held && !saving && !props.refreshing && !props.refreshFailed) setPick(undefined);
    const busy = saving || (held && props.refreshing);
-@@ -301,7 +313,29 @@ export function IssueTrackerProjectRows(props: {
-     if (result._tag !== "Success") setPicks((current) => ({ ...current, [projectId]: before }));
+-  const bound = (projectId: ProjectId) =>
+-    picks[projectId] ?? boundIssueTrackerScopes(tracker, props.bindings[projectId]);
+-  const change = async (projectId: ProjectId, scopes: ReadonlyArray<string>) => {
++  const value = pick ?? boundIssueTrackerScopes(tracker, props.binding);
++  const locked = props.disabled || busy;
++  const primaryScope = value[0];
++  const candidatesQuery = useEnvironmentQuery(
++    primaryScope === undefined
++      ? null
++      : issueEnvironment.candidates({
++          environmentId,
++          input: { projectId: project.id, tracker: tracker.tracker, scope: primaryScope },
++        }),
++  );
++  const lists = candidatesQuery.data?.lists;
++  const ownBinding =
++    props.binding?.tracker === tracker.tracker && props.binding.accountId === tracker.accountId
++      ? props.binding
++      : undefined;
++  const defaultListId = ownBinding?.defaultListId;
++  const resolvedSuggestion =
++    props.suggestion?.boardId !== undefined &&
++    tracker.scopes.some((scope) => scope.key === props.suggestion?.boardId)
++      ? props.suggestion.boardId
++      : props.suggestion?.boardName !== undefined &&
++          tracker.scopes.filter((scope) => scope.name === props.suggestion?.boardName).length === 1
++        ? tracker.scopes.find((scope) => scope.name === props.suggestion?.boardName)!.key
++        : undefined;
++
++  const change = async (scopes: ReadonlyArray<string>) => {
+     if (props.disabled || busy) return;
+-    const binding = issueTrackerBindingFor(tracker, bound(projectId), scopes);
+-    const before = picks[projectId];
++    const binding = issueTrackerBindingFor(tracker, value, scopes);
++    const before = pick;
+     setSaving(true);
+-    setPicks((current) => ({
+-      ...current,
+-      [projectId]: boundIssueTrackerScopes(tracker, binding ?? undefined),
+-    }));
++    setPick(boundIssueTrackerScopes(tracker, binding ?? undefined));
+     const result = await bind({
+       environmentId,
+-      input: issueTrackerBindInput(projectId, tracker, binding),
++      input: issueTrackerBindInput(project.id, tracker, binding),
+     });
+-    if (result._tag !== "Success") setPicks((current) => ({ ...current, [projectId]: before }));
++    if (result._tag !== "Success") setPick(before);
      setSaving(false);
    };
 -  return projects.map((project) => {
-+  const createBoard = async (project: { readonly id: ProjectId; readonly title: string }) => {
-+    if (props.disabled || busy || creating !== null) return;
-+    setCreating(project.id);
+-    // A project bound to another tracker or account keeps that binding; this row shows it unbound.
+-    const value = bound(project.id);
+-    const options = issueTrackerScopeOptions(tracker, value);
+-    const toggle = (key: string) =>
+-      key === UNBOUND
+-        ? []
+-        : value.includes(key)
+-          ? value.filter((scope) => scope !== key)
+-          : [...value, key];
+-    const locked = props.disabled || busy;
+-    return (
++
++  const createBoard = async () => {
++    if (props.disabled || busy || creating) return;
++    setCreating(true);
 +    setFailure(null);
 +    const result = await provision({
 +      environmentId,
@@ -138,161 +516,262 @@ index 78b6e61b4d..a29ec5d363 100644
 +        name: project.title,
 +      },
 +    });
-+    setCreating(null);
++    setCreating(false);
 +    if (result._tag !== "Success") {
-+      setFailure({
-+        projectId: project.id,
-+        text:
-+          issueTrackerConnectFailure(squashAtomCommandFailure(result)) ?? gt`The request failed.`,
-+      });
++      setFailure(
++        issueTrackerConnectFailure(squashAtomCommandFailure(result)) ?? gt`The request failed.`,
++      );
 +    }
 +  };
-+  return projects.flatMap((project) => {
-     // A project bound to another tracker or account keeps that binding; this row shows it unbound.
-     const value = bound(project.id);
-     const options = issueTrackerScopeOptions(tracker, value);
-@@ -312,7 +346,7 @@ export function IssueTrackerProjectRows(props: {
-           ? value.filter((scope) => scope !== key)
-           : [...value, key];
-     const locked = props.disabled || busy;
--    return (
-+    const menu = (
++
++  const setDefaultList = async (listId: string) => {
++    if (props.disabled || busy) return;
++    const base = issueTrackerBindingFor(tracker, value, value);
++    if (base === null) return;
++    setSaving(true);
++    setFailure(null);
++    const result = await bind({
++      environmentId,
++      input: issueTrackerBindInput(project.id, tracker, { ...base, defaultListId: listId }),
++    });
++    setSaving(false);
++    if (result._tag !== "Success") {
++      setFailure(
++        issueTrackerConnectFailure(squashAtomCommandFailure(result)) ?? gt`The request failed.`,
++      );
++    }
++  };
++
++  const toggle = (key: string) =>
++    key === UNBOUND
++      ? []
++      : value.includes(key)
++        ? value.filter((scope) => scope !== key)
++        : [...value, key];
++  const options = issueTrackerScopeOptions(tracker, value);
++  return (
++    <>
        <Menu
-         key={project.id}
+-        key={project.id}
          title={gt`${{ tracker: tracker.displayName }} ${{ scope: tracker.scopeNoun }} for ${{ project: project.title }}`}
-@@ -347,5 +381,26 @@ export function IssueTrackerProjectRows(props: {
+         actions={[
+           {
+@@ -330,7 +424,7 @@ export function IssueTrackerProjectRows(props: {
+             attributes: { disabled: locked || !scope.addable },
+           })),
+         ]}
+-        onPressAction={({ nativeEvent }) => void change(project.id, toggle(nativeEvent.event))}
++        onPressAction={({ nativeEvent }) => void change(toggle(nativeEvent.event))}
+       >
+         <SettingsRow
+           icon="folder"
+@@ -346,6 +440,54 @@ export function IssueTrackerProjectRows(props: {
+           disabled={locked}
          />
        </Menu>
-     );
-+    if (tracker.provisioning !== true) return [menu];
-+    return [
-+      menu,
-+      <SettingsRow
-+        key={`${project.id}-create-board`}
-+        icon="plus"
-+        label={creating === project.id ? gt`Creating…` : gt`Create ${{ scope: tracker.scopeNoun }}`}
-+        disabled={locked || creating !== null}
-+        onPress={() => void createBoard(project)}
-+      />,
-+      ...(failure?.projectId === project.id
-+        ? [
-+            <SettingsRow
-+              key={`${project.id}-create-board-failure`}
-+              icon="info.circle"
-+              label={failure.text}
-+              disabled
-+            />,
-+          ]
-+        : []),
-+    ];
-   });
+-    );
+-  });
++      {tracker.provisioning === true ? (
++        <SettingsRow
++          icon="plus"
++          label={creating ? gt`Creating…` : gt`Create ${{ scope: tracker.scopeNoun }}`}
++          disabled={locked || creating}
++          onPress={() => void createBoard()}
++        />
++      ) : null}
++      {lists !== undefined && lists.length > 0 ? (
++        <Menu
++          title={gt`Default list for ${{ project: project.title }}`}
++          actions={lists.map((list) => ({
++            id: list.id,
++            title: list.name,
++            state: list.id === defaultListId ? ("on" as const) : ("off" as const),
++            attributes: { disabled: locked },
++          }))}
++          onPressAction={({ nativeEvent }) => {
++            if (nativeEvent.event.length > 0) void setDefaultList(nativeEvent.event);
++          }}
++        >
++          <SettingsRow
++            icon="list.number"
++            label={gt`Default list`}
++            valuePosition="trailing"
++            value={lists.find((list) => list.id === defaultListId)?.name ?? gt`Automatic`}
++            disabled={locked}
++          />
++        </Menu>
++      ) : null}
++      {props.suggestion !== undefined &&
++      resolvedSuggestion !== undefined &&
++      !value.includes(resolvedSuggestion) ? (
++        <SettingsRow
++          icon="link"
++          label={gt`Use board from t3.json`}
++          disabled={locked}
++          onPress={() => void change([resolvedSuggestion])}
++        />
++      ) : null}
++      {props.suggestion !== undefined && resolvedSuggestion === undefined ? (
++        <SettingsRow
++          icon="info.circle"
++          label={gt`Board from t3.json is not on this account`}
++          disabled
++        />
++      ) : null}
++      {failure ? <SettingsRow icon="info.circle" label={failure} disabled /> : null}
++    </>
++  );
  }
 diff --git a/apps/mobile/src/i18n/translations/de.json b/apps/mobile/src/i18n/translations/de.json
-index 34745a9ebd..ffc990a689 100644
+index 34745a9ebd..8cf8264085 100644
 --- a/apps/mobile/src/i18n/translations/de.json
 +++ b/apps/mobile/src/i18n/translations/de.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,9 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
++  "40212004f098cb92": "Default list",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "20bcb51b72f81d18": "Trotzdem laden",
    "ff043b6f11a3c75e": "Diese Datei ist zu groß für die Vorschau.",
    "1cddd78588e82fc5": "Chats",
 diff --git a/apps/mobile/src/i18n/translations/en.json b/apps/mobile/src/i18n/translations/en.json
-index f236e6cd3c..ea3d0b6955 100644
+index f236e6cd3c..28b76a2c6b 100644
 --- a/apps/mobile/src/i18n/translations/en.json
 +++ b/apps/mobile/src/i18n/translations/en.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,9 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
++  "40212004f098cb92": "Default list",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "20bcb51b72f81d18": "Load anyway",
    "ff043b6f11a3c75e": "This file is too large to preview.",
    "1cddd78588e82fc5": "Chats",
 diff --git a/apps/mobile/src/i18n/translations/es.json b/apps/mobile/src/i18n/translations/es.json
-index 319718aa31..52646746e5 100644
+index 319718aa31..fd94db0470 100644
 --- a/apps/mobile/src/i18n/translations/es.json
 +++ b/apps/mobile/src/i18n/translations/es.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,9 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
++  "40212004f098cb92": "Default list",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "20bcb51b72f81d18": "Cargar de todos modos",
    "ff043b6f11a3c75e": "Este archivo es demasiado grande para la vista previa.",
    "1cddd78588e82fc5": "Chats",
 diff --git a/apps/mobile/src/i18n/translations/fr.json b/apps/mobile/src/i18n/translations/fr.json
-index 4679d21e9c..4595103d54 100644
+index 4679d21e9c..76bf1bda03 100644
 --- a/apps/mobile/src/i18n/translations/fr.json
 +++ b/apps/mobile/src/i18n/translations/fr.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,9 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
++  "40212004f098cb92": "Default list",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "20bcb51b72f81d18": "Charger quand même",
    "ff043b6f11a3c75e": "Ce fichier est trop volumineux pour être prévisualisé.",
    "1cddd78588e82fc5": "Discussions",
 diff --git a/apps/mobile/src/i18n/translations/ja.json b/apps/mobile/src/i18n/translations/ja.json
-index 3ef5f82484..6a53126db2 100644
+index 3ef5f82484..bd585af8a6 100644
 --- a/apps/mobile/src/i18n/translations/ja.json
 +++ b/apps/mobile/src/i18n/translations/ja.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,9 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
++  "40212004f098cb92": "Default list",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "20bcb51b72f81d18": "そのまま読み込む",
    "ff043b6f11a3c75e": "このファイルは大きすぎてプレビューできません。",
    "1cddd78588e82fc5": "チャット",
 diff --git a/apps/mobile/src/i18n/translations/ko.json b/apps/mobile/src/i18n/translations/ko.json
-index 82b0ba18eb..529100c8c9 100644
+index 82b0ba18eb..a241e13279 100644
 --- a/apps/mobile/src/i18n/translations/ko.json
 +++ b/apps/mobile/src/i18n/translations/ko.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,9 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
++  "40212004f098cb92": "Default list",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "20bcb51b72f81d18": "그래도 불러오기",
    "ff043b6f11a3c75e": "이 파일은 너무 커서 미리 볼 수 없습니다.",
    "1cddd78588e82fc5": "채팅",
 diff --git a/apps/mobile/src/i18n/translations/pl.json b/apps/mobile/src/i18n/translations/pl.json
-index 55371fa6b8..53c3b97cc4 100644
+index 55371fa6b8..24974046fd 100644
 --- a/apps/mobile/src/i18n/translations/pl.json
 +++ b/apps/mobile/src/i18n/translations/pl.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,9 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
++  "40212004f098cb92": "Default list",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "20bcb51b72f81d18": "Wczytaj mimo to",
    "ff043b6f11a3c75e": "Ten plik jest za duży, aby wyświetlić podgląd.",
    "1cddd78588e82fc5": "Czaty",
 diff --git a/apps/mobile/src/i18n/translations/pt-BR.json b/apps/mobile/src/i18n/translations/pt-BR.json
-index f4aa617cc0..8b49e22fd9 100644
+index f4aa617cc0..0c031100a1 100644
 --- a/apps/mobile/src/i18n/translations/pt-BR.json
 +++ b/apps/mobile/src/i18n/translations/pt-BR.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,9 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
++  "40212004f098cb92": "Default list",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "20bcb51b72f81d18": "Carregar mesmo assim",
    "ff043b6f11a3c75e": "Este arquivo é grande demais para a prévia.",
    "1cddd78588e82fc5": "Chats",
 diff --git a/apps/mobile/src/i18n/translations/ru.json b/apps/mobile/src/i18n/translations/ru.json
-index b54610de1e..afcd72ed10 100644
+index b54610de1e..678aa0a45c 100644
 --- a/apps/mobile/src/i18n/translations/ru.json
 +++ b/apps/mobile/src/i18n/translations/ru.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,9 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
++  "40212004f098cb92": "Default list",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "20bcb51b72f81d18": "Всё равно загрузить",
    "ff043b6f11a3c75e": "Этот файл слишком большой для предпросмотра.",
    "1cddd78588e82fc5": "Чаты",
 diff --git a/apps/mobile/src/i18n/translations/sv.json b/apps/mobile/src/i18n/translations/sv.json
-index c736ffcae9..e5aa955b32 100644
+index c736ffcae9..6f7765a20f 100644
 --- a/apps/mobile/src/i18n/translations/sv.json
 +++ b/apps/mobile/src/i18n/translations/sv.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,9 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
++  "40212004f098cb92": "Default list",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "20bcb51b72f81d18": "Läs in ändå",
    "ff043b6f11a3c75e": "Filen är för stor för att förhandsgranska.",
    "1cddd78588e82fc5": "Chattar",
 diff --git a/apps/mobile/src/i18n/translations/zh.json b/apps/mobile/src/i18n/translations/zh.json
-index c11d7b267a..052b380a7d 100644
+index c11d7b267a..384c49fbb3 100644
 --- a/apps/mobile/src/i18n/translations/zh.json
 +++ b/apps/mobile/src/i18n/translations/zh.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,9 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
++  "40212004f098cb92": "Default list",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "20bcb51b72f81d18": "仍要加载",
    "ff043b6f11a3c75e": "此文件太大，无法预览。",
@@ -484,10 +963,19 @@ index a0c3999812..42ec13f7b3 100644
                  subjectId: input.subjectId,
                  content: input.content,
 diff --git a/apps/server/src/issue/IssueTrackerConnections.test.ts b/apps/server/src/issue/IssueTrackerConnections.test.ts
-index 58e501d700..c4536cc18c 100644
+index 58e501d700..cb1977ef7b 100644
 --- a/apps/server/src/issue/IssueTrackerConnections.test.ts
 +++ b/apps/server/src/issue/IssueTrackerConnections.test.ts
-@@ -26,13 +26,25 @@ describe("IssueTrackerConnections", () => {
+@@ -14,6 +14,8 @@ import {
+ 
+ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+ import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
++import * as ProjectService from "../project/ProjectService.ts";
++import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
+ import * as SqlitePersistence from "../persistence/Sqlite.ts";
+ import * as IssueTrackerConnections from "./IssueTrackerConnections.ts";
+ import * as IssueTrackerRegistry from "./IssueTrackerRegistry.ts";
+@@ -26,13 +28,25 @@ describe("IssueTrackerConnections", () => {
      const probing = Deferred.makeUnsafe<void>();
      const released = Deferred.makeUnsafe<void>();
      let random = 0;
@@ -513,7 +1001,28 @@ index 58e501d700..c4536cc18c 100644
        probeCredential: ({ token }: { readonly token: string }) =>
          token === "bad"
            ? Effect.fail(
-@@ -91,6 +103,29 @@ describe("IssueTrackerConnections", () => {
+@@ -74,6 +88,20 @@ describe("IssueTrackerConnections", () => {
+             SecureRandom.SecureRandom,
+             SecureRandom.make((size) => new Uint8Array(size).fill(++random)),
+           ),
++          Layer.mock(ProjectService.ProjectService)({
++            listShells: () => Effect.succeed([{ id: "work", workspaceRoot: "/w/work" }] as never),
++          }),
++          Layer.succeed(
++            T3ProjectFileLoader.T3ProjectFileLoader,
++            T3ProjectFileLoader.T3ProjectFileLoader.of({
++              load: (root) =>
++                Effect.succeed(
++                  root === "/w/work"
++                    ? Option.some({ trello: { boardName: "Web Board" } })
++                    : Option.none(),
++                ),
++            }),
++          ),
+         ),
+       ),
+     );
+@@ -91,6 +119,29 @@ describe("IssueTrackerConnections", () => {
          "issue-tracker-bGluZWFy-token": "work",
          [`issue-tracker-bGluZWFy-account-${accountId}-token`]: "home",
        });
@@ -543,11 +1052,21 @@ index 58e501d700..c4536cc18c 100644
        yield* connections.bindProject({
          projectId: "work" as ProjectId,
          binding: { tracker: LINEAR, scope: "ENG" },
+@@ -105,6 +156,9 @@ describe("IssueTrackerConnections", () => {
+         bindings: { work: { tracker: LINEAR, scope: "ENG" } },
+         accountBindings: { home: { tracker: LINEAR, accountId, scope: "ENG" } },
+       });
++      expect((yield* connections.list).trelloSuggestions).toEqual({
++        work: { boardName: "Web Board" },
++      });
+       // An older client offers the added account's project as unbound; its unbind leaves it.
+       yield* connections.bindProject({ projectId: "home" as ProjectId, binding: null });
+       expect((yield* connections.list).accountBindings).toHaveProperty("home");
 diff --git a/apps/server/src/issue/IssueTrackerConnections.ts b/apps/server/src/issue/IssueTrackerConnections.ts
-index 624cf55fe8..2b1a675975 100644
+index 624cf55fe8..1261ccde31 100644
 --- a/apps/server/src/issue/IssueTrackerConnections.ts
 +++ b/apps/server/src/issue/IssueTrackerConnections.ts
-@@ -19,12 +19,15 @@ import {
+@@ -19,15 +19,20 @@ import {
    type IssueTrackerConnectInput,
    type IssueTrackerConnection,
    type IssueTrackerConnectionList,
@@ -563,7 +1082,12 @@ index 624cf55fe8..2b1a675975 100644
  
  import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
  import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
-@@ -54,6 +57,13 @@ export class IssueTrackerConnections extends Context.Service<
++import * as ProjectService from "../project/ProjectService.ts";
++import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
+ import * as IssueService from "./IssueService.ts";
+ import {
+   decodeIssueTrackerCredential,
+@@ -54,6 +59,13 @@ export class IssueTrackerConnections extends Context.Service<
      readonly bindProject: (
        input: IssueTrackerBindProjectInput,
      ) => Effect.Effect<void, IssueTrackerConnectionError>;
@@ -577,7 +1101,133 @@ index 624cf55fe8..2b1a675975 100644
    }
  >()("t3/issue/IssueTrackerConnections") {}
  
-@@ -345,21 +355,115 @@ const make = Effect.gen(function* () {
+@@ -61,6 +73,8 @@ const make = Effect.gen(function* () {
+   const registry = yield* IssueTrackerRegistry.IssueTrackerRegistry;
+   const secrets = yield* ServerSecretStore.ServerSecretStore;
+   const bindings = yield* IssueTrackerBindings.IssueTrackerBindingsRepository;
++  const projects = yield* ProjectService.ProjectService;
++  const projectFiles = yield* T3ProjectFileLoader.T3ProjectFileLoader;
+   // Account checks, credential writes, and removals run one at a time, so a removal cannot land
+   // between a check and the write that relied on it.
+   const accountLock = yield* Semaphore.make(1);
+@@ -160,46 +174,81 @@ const make = Effect.gen(function* () {
+       ),
+     );
+ 
+-  const list: IssueTrackerConnections["Service"]["list"] = Effect.all({
+-    trackers: registry.standalone.pipe(
+-      Effect.flatMap((trackers) =>
+-        Effect.forEach(trackers, (api) => current(api, null), { concurrency: 4 }),
++  const list: IssueTrackerConnections["Service"]["list"] = Effect.gen(function* () {
++    const {
++      trackers,
++      accounts,
++      bindings: bound,
++    } = yield* Effect.all({
++      trackers: registry.standalone.pipe(
++        Effect.flatMap((trackers) =>
++          Effect.forEach(trackers, (api) => current(api, null), { concurrency: 4 }),
++        ),
+       ),
+-    ),
+-    accounts: bindings.listAccounts.pipe(
+-      Effect.mapError(secretFailure(anyTracker, "The saved accounts could not be read.")),
+-      Effect.flatMap((accounts) =>
+-        registry.standalone.pipe(
+-          Effect.flatMap((standalone) =>
+-            Effect.forEach(
+-              accounts.flatMap((account) => {
+-                const api = standalone.find((tracker) => tracker.kind === account.tracker);
+-                return api === undefined ? [] : [{ api, accountId: account.accountId }];
+-              }),
+-              ({ api, accountId }) => current(api, accountId),
+-              { concurrency: 4 },
++      accounts: bindings.listAccounts.pipe(
++        Effect.mapError(secretFailure(anyTracker, "The saved accounts could not be read.")),
++        Effect.flatMap((accounts) =>
++          registry.standalone.pipe(
++            Effect.flatMap((standalone) =>
++              Effect.forEach(
++                accounts.flatMap((account) => {
++                  const api = standalone.find((tracker) => tracker.kind === account.tracker);
++                  return api === undefined ? [] : [{ api, accountId: account.accountId }];
++                }),
++                ({ api, accountId }) => current(api, accountId),
++                { concurrency: 4 },
++              ),
+             ),
+           ),
+         ),
+       ),
+-    ),
+-    bindings: bindings.list().pipe(
+-      // No single tracker is at fault; the first registered one carries the report.
+-      Effect.mapError(secretFailure(anyTracker, "The project bindings could not be read.")),
+-    ),
+-  }).pipe(
+-    Effect.map(({ trackers, accounts, bindings: bound }) => {
+-      const all = [...bound];
+-      return {
+-        trackers,
+-        accounts,
+-        bindings: Object.fromEntries(all.filter(([, binding]) => binding.accountId === undefined)),
+-        accountBindings: Object.fromEntries(
+-          all.filter(([, binding]) => binding.accountId !== undefined),
+-        ),
+-      };
+-    }),
+-  );
++      bindings: bindings.list().pipe(
++        // No single tracker is at fault; the first registered one carries the report.
++        Effect.mapError(secretFailure(anyTracker, "The project bindings could not be read.")),
++      ),
++    });
++    const all = [...bound];
++    // Suggestions are a convenience on top of the bindings: a project read or file failure
++    // must never take the connections list down with it.
++    const shells = yield* projects.listShells().pipe(Effect.orElseSucceed(() => []));
++    const loaded = yield* Effect.forEach(
++      shells,
++      (shell) =>
++        projectFiles
++          .load(shell.workspaceRoot)
++          .pipe(Effect.map((file) => [shell.id, file] as const)),
++      { concurrency: 8 },
++    );
++    const trelloSuggestions = Object.fromEntries(
++      loaded.flatMap(([projectId, file]) => {
++        const trello = Option.match(file, {
++          onNone: () => undefined,
++          onSome: (loadedFile) => loadedFile.trello,
++        });
++        return trello === undefined ||
++          (trello.boardId === undefined && trello.boardName === undefined)
++          ? []
++          : [
++              [
++                projectId,
++                {
++                  ...(trello.boardId === undefined ? {} : { boardId: trello.boardId }),
++                  ...(trello.boardName === undefined ? {} : { boardName: trello.boardName }),
++                },
++              ] as const,
++            ];
++      }),
++    );
++    return {
++      trackers,
++      accounts,
++      bindings: Object.fromEntries(all.filter(([, binding]) => binding.accountId === undefined)),
++      accountBindings: Object.fromEntries(
++        all.filter(([, binding]) => binding.accountId !== undefined),
++      ),
++      ...(Object.keys(trelloSuggestions).length === 0 ? {} : { trelloSuggestions }),
++    };
++  });
+ 
+   const disconnect = Effect.fn("IssueTrackerConnections.disconnect")(function* (
+     api: StandaloneIssueTrackerApi,
+@@ -345,21 +394,115 @@ const make = Effect.gen(function* () {
            Effect.mapError(secretFailure(anyTracker, "The project bindings could not be read.")),
          )).get(input.projectId);
        if (current !== undefined && current.accountId !== input.accountId) return;
@@ -882,6 +1532,19 @@ index 0000000000..fab2c93f61
 +    ALTER TABLE issue_tracker_bindings ADD COLUMN closed_list_ids TEXT NOT NULL DEFAULT '[]'
 +  `;
 +});
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index 077cfa3c8d..6d18b361bf 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -498,6 +498,8 @@ const layerPullRequestService = PullRequestService.layer.pipe(
+ // instance the listing reads through.
+ const layerIssueService = Layer.merge(IssueService.layer, IssueTrackerConnections.layer).pipe(
+   Layer.provide(Layer.merge(IssueTrackerRegistry.layer, IssueTrackerBindings.layer)),
++  Layer.provide(RuntimeLayer.layerProjectService),
++  Layer.provide(T3ProjectFileLoader.layer),
+ );
+ 
+ // One instance serves MCP link calls and refreshes snapshots on thread events.
 diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
 index 4db8eda431..177aac5458 100644
 --- a/apps/server/src/ws.ts
@@ -936,10 +1599,21 @@ index 50326153b6..f16ae881aa 100644
  
  /** A git host's tracker wears the host's own icon and name; a standalone tracker wears its kind. */
 diff --git a/apps/web/src/components/settings/IssueTrackerSettings.tsx b/apps/web/src/components/settings/IssueTrackerSettings.tsx
-index 451f814a9c..deb9bf86ff 100644
+index 451f814a9c..20f5d8a6f3 100644
 --- a/apps/web/src/components/settings/IssueTrackerSettings.tsx
 +++ b/apps/web/src/components/settings/IssueTrackerSettings.tsx
-@@ -24,7 +24,7 @@ import { useEnvironmentQuery } from "../../state/query";
+@@ -15,16 +15,18 @@ import { ChevronDownIcon, ExternalLinkIcon, PlusIcon, XIcon } from "lucide-react
+ import { useState, type ElementType } from "react";
+ import type {
+   EnvironmentId,
++  IssueTrackerBoardSuggestion,
+   IssueTrackerConnection,
+   IssueTrackerConnectionList,
+   ProjectId,
+ } from "@t3tools/contracts";
+ 
+ import { useEnvironmentQuery } from "../../state/query";
++import { issueEnvironment } from "~/state/issues";
  import { issueTrackerEnvironment } from "../../state/issueTrackers";
  import { useProjects, useServerConfigs } from "../../state/entities";
  import { useAtomCommand } from "../../state/use-atom-command";
@@ -948,7 +1622,7 @@ index 451f814a9c..deb9bf86ff 100644
  import { cn } from "~/lib/utils";
  
  import { Badge } from "../ui/badge";
-@@ -44,6 +44,7 @@ type TrackerIcon = ElementType<{ className?: string }>;
+@@ -44,6 +46,7 @@ type TrackerIcon = ElementType<{ className?: string }>;
  const TRACKER_ICONS: Partial<Record<string, TrackerIcon>> = {
    jira: JiraIcon,
    linear: LinearIcon,
@@ -956,7 +1630,54 @@ index 451f814a9c..deb9bf86ff 100644
  };
  
  /**
-@@ -332,14 +333,44 @@ function ProjectBindings({
+@@ -101,6 +104,7 @@ export function IssueTrackerSettings({ environmentId }: { readonly environmentId
+             environmentId={environmentId}
+             tracker={account}
+             bindings={issueTrackerBindings(query.data)}
++            trelloSuggestions={query.data?.trelloSuggestions}
+             refreshing={query.isPending}
+             refreshFailed={query.error !== null}
+             canAddAccount={canAddAccount && account.accountId === undefined}
+@@ -115,6 +119,7 @@ function TrackerRow({
+   environmentId,
+   tracker,
+   bindings,
++  trelloSuggestions,
+   refreshing,
+   refreshFailed,
+   canAddAccount,
+@@ -122,6 +127,7 @@ function TrackerRow({
+   readonly environmentId: EnvironmentId;
+   readonly tracker: IssueTrackerConnection;
+   readonly bindings: IssueTrackerConnectionList["bindings"];
++  readonly trelloSuggestions?: IssueTrackerConnectionList["trelloSuggestions"];
+   readonly refreshing: boolean;
+   readonly refreshFailed: boolean;
+   readonly canAddAccount: boolean;
+@@ -294,6 +300,7 @@ function TrackerRow({
+                   environmentId={environmentId}
+                   tracker={tracker}
+                   bindings={bindings}
++                  trelloSuggestions={trelloSuggestions}
+                   refreshing={refreshing}
+                   refreshFailed={refreshFailed}
+                 />
+@@ -318,12 +325,14 @@ function ProjectBindings({
+   environmentId,
+   tracker,
+   bindings,
++  trelloSuggestions,
+   refreshing,
+   refreshFailed,
+ }: {
+   readonly environmentId: EnvironmentId;
+   readonly tracker: IssueTrackerConnection;
+   readonly bindings: IssueTrackerConnectionList["bindings"];
++  readonly trelloSuggestions?: IssueTrackerConnectionList["trelloSuggestions"];
+   readonly refreshing: boolean;
+   readonly refreshFailed: boolean;
+ }) {
+@@ -332,14 +341,44 @@ function ProjectBindings({
    const bind = useAtomCommand(issueTrackerEnvironment.bindProject, {
      label: `bind project to ${tracker.displayName}`,
    });
@@ -1002,7 +1723,32 @@ index 451f814a9c..deb9bf86ff 100644
  
    const change = async (projectId: ProjectId, scopes: ReadonlyArray<string>) => {
      if (busy) return;
-@@ -373,48 +404,65 @@ function ProjectBindings({
+@@ -358,6 +397,24 @@ function ProjectBindings({
+     setSaving(false);
+   };
+ 
++  const setDefaultList = async (projectId: ProjectId, defaultListId: string) => {
++    if (busy) return;
++    const base = issueTrackerBindingFor(tracker, bound(projectId), bound(projectId));
++    if (base === null) return;
++    setSaving(true);
++    setFailure(null);
++    const result = await bind({
++      environmentId,
++      input: issueTrackerBindInput(projectId, tracker, { ...base, defaultListId }),
++    });
++    setSaving(false);
++    if (result._tag !== "Success") {
++      setFailure(
++        issueTrackerConnectFailure(squashAtomCommandFailure(result)) ?? gt`The request failed.`,
++      );
++    }
++  };
++
+   return (
+     <>
+       <SettingsRow
+@@ -373,48 +430,175 @@ function ProjectBindings({
              key={project.id}
              title={project.title}
              control={
@@ -1096,121 +1842,264 @@ index 451f814a9c..deb9bf86ff 100644
 +                      : gt`Create ${{ scope: tracker.scopeNoun }}`}
 +                  </Button>
 +                ) : null}
++                <ProjectBindingExtras
++                  environmentId={environmentId}
++                  tracker={tracker}
++                  project={project}
++                  binding={bindings[project.id]}
++                  boundScopes={value}
++                  suggestion={trelloSuggestions?.[project.id]}
++                  disabled={busy || creating !== null}
++                  onBindScopes={(scopes) => void change(project.id, scopes)}
++                  onSetDefaultList={(listId) => void setDefaultList(project.id, listId)}
++                />
 +              </div>
              }
            />
          );
        })}
 +      {failure ? <p className="px-3 pb-3 text-xs text-destructive sm:px-4">{failure}</p> : null}
++    </>
++  );
++}
++
++/**
++ * Per-project extras under the scope picker: the tracker's default list when it offers lists
++ * for the bound scope, and a one-click bind for the board the project's `t3.json` suggests.
++ * The suggestion resolves by board id or by unique board name against the scopes this
++ * account can already see; anything else is shown as unavailable, never bound silently.
++ */
++function ProjectBindingExtras({
++  environmentId,
++  tracker,
++  project,
++  binding,
++  boundScopes,
++  suggestion,
++  disabled,
++  onBindScopes,
++  onSetDefaultList,
++}: {
++  readonly environmentId: EnvironmentId;
++  readonly tracker: IssueTrackerConnection;
++  readonly project: { readonly id: ProjectId; readonly title: string };
++  readonly binding: IssueTrackerConnectionList["bindings"][ProjectId] | undefined;
++  readonly boundScopes: ReadonlyArray<string>;
++  readonly suggestion: IssueTrackerBoardSuggestion | undefined;
++  readonly disabled: boolean;
++  readonly onBindScopes: (scopes: ReadonlyArray<string>) => void;
++  readonly onSetDefaultList: (listId: string) => void;
++}) {
++  const gt = useGT();
++  const primaryScope = boundScopes[0];
++  const candidatesQuery = useEnvironmentQuery(
++    primaryScope === undefined
++      ? null
++      : issueEnvironment.candidates({
++          environmentId,
++          input: { projectId: project.id, tracker: tracker.tracker, scope: primaryScope },
++        }),
++  );
++  const lists = candidatesQuery.data?.lists;
++  const ownBinding =
++    binding?.tracker === tracker.tracker && binding.accountId === tracker.accountId
++      ? binding
++      : undefined;
++  const defaultListId = ownBinding?.defaultListId;
++  const resolvedSuggestion =
++    suggestion?.boardId !== undefined &&
++    tracker.scopes.some((scope) => scope.key === suggestion.boardId)
++      ? suggestion.boardId
++      : suggestion?.boardName !== undefined &&
++          tracker.scopes.filter((scope) => scope.name === suggestion.boardName).length === 1
++        ? tracker.scopes.find((scope) => scope.name === suggestion.boardName)!.key
++        : undefined;
++  return (
++    <>
++      {lists !== undefined && lists.length > 0 ? (
++        <Select
++          value={defaultListId ?? ""}
++          disabled={disabled}
++          onValueChange={(next) => {
++            if (typeof next === "string" && next.length > 0) onSetDefaultList(next);
++          }}
++        >
++          <SelectTrigger
++            aria-label={gt`Default list for ${{ project: project.title }}`}
++            className="w-full"
++            size="sm"
++          >
++            <SelectValue>
++              {lists.find((list) => list.id === defaultListId)?.name ?? gt`Automatic`}
++            </SelectValue>
++          </SelectTrigger>
++          <SelectPopup>
++            {lists.map((list) => (
++              <SelectItem key={list.id} value={list.id}>
++                {list.name}
++              </SelectItem>
++            ))}
++          </SelectPopup>
++        </Select>
++      ) : null}
++      {suggestion !== undefined &&
++      resolvedSuggestion !== undefined &&
++      !boundScopes.includes(resolvedSuggestion) ? (
++        <Button
++          type="button"
++          size="xs"
++          variant="outline"
++          disabled={disabled}
++          onClick={() => onBindScopes([resolvedSuggestion])}
++        >
++          {gt`Use board from t3.json`}
++        </Button>
++      ) : null}
++      {suggestion !== undefined && resolvedSuggestion === undefined ? (
++        <span className="text-xs text-muted-foreground">{gt`Board from t3.json is not on this account`}</span>
++      ) : null}
      </>
    );
  }
 diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
-index 5f972168e5..6ba7310348 100644
+index 1c433b0bab..58ce09cb57 100644
 --- a/apps/web/src/i18n/translations/de.json
 +++ b/apps/web/src/i18n/translations/de.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "58340a699c9ec941": "Nebenchat",
    "80b5e637e4e2b99b": "Kommentare müssen an einer Zeile innerhalb des Diffs verankert sein.",
    "ee478f4526b4ca8f": "Thread",
 diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
-index 9495f08486..83d4bebc75 100644
+index 8273398461..40350ab8a0 100644
 --- a/apps/web/src/i18n/translations/en.json
 +++ b/apps/web/src/i18n/translations/en.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "58340a699c9ec941": "Side chat",
    "80b5e637e4e2b99b": "Comments must be anchored to a line within the diff.",
    "ee478f4526b4ca8f": "Thread",
 diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
-index d3b413ae5f..6cb9a56b81 100644
+index 9359b71886..a13b8488f8 100644
 --- a/apps/web/src/i18n/translations/es.json
 +++ b/apps/web/src/i18n/translations/es.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "58340a699c9ec941": "Chat lateral",
    "80b5e637e4e2b99b": "Los comentarios deben estar vinculados a una línea dentro del diff.",
    "ee478f4526b4ca8f": "Hilo",
 diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
-index 8c72cf743b..4de8248057 100644
+index 540b509644..f70de7492e 100644
 --- a/apps/web/src/i18n/translations/fr.json
 +++ b/apps/web/src/i18n/translations/fr.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "58340a699c9ec941": "Discussion annexe",
    "80b5e637e4e2b99b": "Les commentaires doivent être rattachés à une ligne du diff.",
    "ee478f4526b4ca8f": "Fil",
 diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
-index 25f52977fc..4cd4832b35 100644
+index 3182fd1f6f..76ba1062c1 100644
 --- a/apps/web/src/i18n/translations/ja.json
 +++ b/apps/web/src/i18n/translations/ja.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "58340a699c9ec941": "サイドチャット",
    "80b5e637e4e2b99b": "コメントは差分内の行に紐付ける必要があります。",
    "ee478f4526b4ca8f": "スレッド",
 diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
-index dcf499663b..4dfa9126f5 100644
+index c5ca01041c..c6d0c8722b 100644
 --- a/apps/web/src/i18n/translations/ko.json
 +++ b/apps/web/src/i18n/translations/ko.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "58340a699c9ec941": "사이드 채팅",
    "80b5e637e4e2b99b": "댓글은 diff 내의 줄에 연결해야 합니다.",
    "ee478f4526b4ca8f": "스레드",
 diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
-index 2b37b51985..adf2b026f2 100644
+index d2ac9a8a4a..30ecd09ca3 100644
 --- a/apps/web/src/i18n/translations/pl.json
 +++ b/apps/web/src/i18n/translations/pl.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "58340a699c9ec941": "Czat boczny",
    "80b5e637e4e2b99b": "Komentarze muszą być przypisane do wiersza w diffie.",
    "ee478f4526b4ca8f": "Wątek",
 diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
-index 1d5ff9c9c7..4720eeba4f 100644
+index 1493045e8b..c104a41441 100644
 --- a/apps/web/src/i18n/translations/pt-BR.json
 +++ b/apps/web/src/i18n/translations/pt-BR.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "58340a699c9ec941": "Chat paralelo",
    "80b5e637e4e2b99b": "Os comentários devem estar vinculados a uma linha dentro do diff.",
    "ee478f4526b4ca8f": "Thread",
 diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
-index 1383f55300..bb4b8fd48f 100644
+index a9c0823cd4..2f42fb35fe 100644
 --- a/apps/web/src/i18n/translations/ru.json
 +++ b/apps/web/src/i18n/translations/ru.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "58340a699c9ec941": "Боковой чат",
    "80b5e637e4e2b99b": "Комментарии должны быть привязаны к строке внутри diff.",
    "ee478f4526b4ca8f": "Тред",
 diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
-index e2fd4965c1..a16dce53f0 100644
+index 1267ced6f7..5c5e138140 100644
 --- a/apps/web/src/i18n/translations/sv.json
 +++ b/apps/web/src/i18n/translations/sv.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "58340a699c9ec941": "Sidochatt",
    "80b5e637e4e2b99b": "Kommentarer måste förankras på en rad i diffen.",
    "ee478f4526b4ca8f": "Tråd",
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
-index 5094a524ba..7b15098198 100644
+index ff0d1304d4..080f9350e3 100644
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  {
++  "173978609bacdc8d": ["Default list for ", ["project"]],
++  "99eae1456a079935": "Use board from t3.json",
++  "52216cbd17df7d3d": "Board from t3.json is not on this account",
 +  "b06048971990ef3c": ["Create ", ["scope"]],
    "58340a699c9ec941": "侧聊",
    "80b5e637e4e2b99b": "评论必须锚定到差异中的某一行。",
@@ -1348,10 +2237,34 @@ index ad0e49044f..06726ac204 100644
    [WS_METHODS.pullRequestsGenerateReviewGuide]: AuthOrchestrationOperateScope,
    [WS_METHODS.projectsCreateFromThread]: AuthOrchestrationOperateScope,
 diff --git a/packages/contracts/src/issue.ts b/packages/contracts/src/issue.ts
-index 9e60dda657..04983894e4 100644
+index 9e60dda657..04d1daeef3 100644
 --- a/packages/contracts/src/issue.ts
 +++ b/packages/contracts/src/issue.ts
-@@ -637,11 +637,19 @@ export const StandaloneIssueTrackerDescriptor = Schema.Struct({
+@@ -484,10 +484,23 @@ export const IssueAssigneeCandidate = Schema.Struct({
+ });
+ export type IssueAssigneeCandidate = typeof IssueAssigneeCandidate.Type;
+ 
++/** One list (state) of a scope, by the id a binding can name it by. */
++export const IssueListCandidate = Schema.Struct({
++  id: TrimmedNonEmptyString,
++  name: TrimmedNonEmptyString,
++  category: IssueStateCategory,
++});
++export type IssueListCandidate = typeof IssueListCandidate.Type;
++
+ /** The labels and people a scope offers, read when a picker opens rather than with every issue. */
+ export const IssueCandidates = Schema.Struct({
+   labels: Schema.Array(IssueLabelCandidate),
+   assignees: Schema.Array(IssueAssigneeCandidate),
++  /**
++   * The scope's lists, for trackers whose binding can name one by id (Trello's default
++   * list). Absent from trackers without that notion.
++   */
++  lists: Schema.optional(Schema.Array(IssueListCandidate)),
+   /** `assignees` is incomplete, and the tracker searches the rest by `IssueCandidatesInput.query`. */
+   assigneeSearch: Schema.optional(Schema.Boolean),
+   /** The tracker has more than were read, so somebody missing is not necessarily ineligible. */
+@@ -637,11 +650,19 @@ export const StandaloneIssueTrackerDescriptor = Schema.Struct({
        ),
      ),
    }),
@@ -1366,12 +2279,12 @@ index 9e60dda657..04983894e4 100644
  export const MAX_ISSUE_TRACKER_ADDITIONAL_SCOPES = 250;
  
 +/** Most lists a binding can declare closed on its tracker's behalf (see `closedListIds`). */
-+export const MAX_ISSUE_TRACKER_CLOSED_LISTS = 50;
++const MAX_ISSUE_TRACKER_CLOSED_LISTS = 50;
 +
  /**
   * Which standalone tracker scopes a project's issues come from, beside its git host's own.
   * `scope` is where agents file new issues; `additionalScopes` are listed and written too.
-@@ -656,6 +664,20 @@ export const IssueTrackerProjectBinding = Schema.Struct({
+@@ -656,6 +677,20 @@ export const IssueTrackerProjectBinding = Schema.Struct({
        Schema.isMaxLength(MAX_ISSUE_TRACKER_ADDITIONAL_SCOPES),
      ),
    ),
@@ -1392,7 +2305,33 @@ index 9e60dda657..04983894e4 100644
  });
  export type IssueTrackerProjectBinding = typeof IssueTrackerProjectBinding.Type;
  
-@@ -734,6 +756,27 @@ export const IssueTrackerBindProjectInput = Schema.Struct({
+@@ -693,6 +728,13 @@ export const IssueTrackerConnection = Schema.Struct({
+ });
+ export type IssueTrackerConnection = typeof IssueTrackerConnection.Type;
+ 
++/** A board a project's checked-in `t3.json` suggests binding it to, by id or by unique name. */
++export const IssueTrackerBoardSuggestion = Schema.Struct({
++  boardId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(512))),
++  boardName: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
++});
++export type IssueTrackerBoardSuggestion = typeof IssueTrackerBoardSuggestion.Type;
++
+ export const IssueTrackerConnectionList = Schema.Struct({
+   /** Each standalone tracker's first account. */
+   trackers: Schema.Array(IssueTrackerConnection),
+@@ -706,6 +748,11 @@ export const IssueTrackerConnectionList = Schema.Struct({
+   bindings: Schema.Record(ProjectId, IssueTrackerProjectBinding),
+   /** Projects bound with an added account. Absent from older servers. */
+   accountBindings: Schema.optional(Schema.Record(ProjectId, IssueTrackerProjectBinding)),
++  /**
++   * Boards each project's checked-in `t3.json` suggests binding, keyed by project. A
++   * suggestion only pre-fills the picker; it never binds by itself. Absent from older servers.
++   */
++  trelloSuggestions: Schema.optional(Schema.Record(ProjectId, IssueTrackerBoardSuggestion)),
+ });
+ export type IssueTrackerConnectionList = typeof IssueTrackerConnectionList.Type;
+ 
+@@ -734,6 +781,27 @@ export const IssueTrackerBindProjectInput = Schema.Struct({
  });
  export type IssueTrackerBindProjectInput = typeof IssueTrackerBindProjectInput.Type;
  
@@ -1462,6 +2401,42 @@ index b8786c6630..10e49e6fbf 100644
    WsGuestShareCreateRpc,
    WsServerProbeRpc,
    WsServerGetConfigRpc,
+diff --git a/packages/contracts/src/t3ProjectFile.ts b/packages/contracts/src/t3ProjectFile.ts
+index 543a3603d5..1b4a8d2628 100644
+--- a/packages/contracts/src/t3ProjectFile.ts
++++ b/packages/contracts/src/t3ProjectFile.ts
+@@ -148,6 +148,31 @@ export const T3ProjectFile = Schema.Struct({
+       })
+       .check(Schema.isMaxLength(T3_PROJECT_FILE_MAX_SCRIPTS)),
+   ),
++  trello: Schema.optionalKey(
++    Schema.Struct({
++      boardId: Schema.optionalKey(
++        trimmedNonEmpty(
++          {
++            description:
++              "Trello board id this repository suggests binding its projects to. Suggests only: Settings still confirms the binding, and the account must be able to see the board.",
++          },
++          T3_PROJECT_FILE_PATH_MAX_LENGTH,
++        ),
++      ),
++      boardName: Schema.optionalKey(
++        trimmedNonEmpty(
++          {
++            description:
++              "Trello board name to suggest when no boardId is given. Used only when it matches exactly one board the connected account can see.",
++          },
++          200,
++        ),
++      ),
++    }).annotate({
++      description:
++        "Trello board this repository suggests binding its projects to. Pre-fills the binding picker in Settings; it never binds by itself.",
++    }),
++  ),
+ }).annotate({
+   title: "T3 project file",
+   description:
 diff --git a/packages/issue-tracker-trello/package.json b/packages/issue-tracker-trello/package.json
 new file mode 100644
 index 0000000000..fa7a38abf2
@@ -2435,10 +3410,10 @@ index 0000000000..fdf2e3a738
 +export const layer = Layer.effect(TrelloApi, make);
 diff --git a/packages/issue-tracker-trello/src/server/TrelloIssueTracker.test.ts b/packages/issue-tracker-trello/src/server/TrelloIssueTracker.test.ts
 new file mode 100644
-index 0000000000..df6d3c68f5
+index 0000000000..f3bf8d2be5
 --- /dev/null
 +++ b/packages/issue-tracker-trello/src/server/TrelloIssueTracker.test.ts
-@@ -0,0 +1,1065 @@
+@@ -0,0 +1,1073 @@
 +import { describe, expect, it } from "@effect/vitest";
 +import * as Effect from "effect/Effect";
 +import * as Layer from "effect/Layer";
@@ -3394,6 +4369,14 @@ index 0000000000..df6d3c68f5
 +          { login: "julius", name: "Julius Marminge", avatarUrl: null, id: "m_julius" },
 +          { login: "theo", name: "Theo Browne", avatarUrl: null, id: "m_theo" },
 +        ],
++        lists: [
++          { id: "l_todo", name: "To Do", category: "open" },
++          { id: "l_done", name: "Done", category: "open" },
++          { id: "l_hopper", name: "IN THE HOPPER", category: "closed" },
++          { id: "l_doing", name: "Doing", category: "open" },
++          { id: "l_doing2", name: "Doing (2)", category: "open" },
++          { id: "l_archived", name: "Archived (2)", category: "open" },
++        ],
 +        assigneeSearch: false,
 +        truncated: false,
 +      });
@@ -3506,10 +4489,10 @@ index 0000000000..df6d3c68f5
 +});
 diff --git a/packages/issue-tracker-trello/src/server/TrelloIssueTracker.ts b/packages/issue-tracker-trello/src/server/TrelloIssueTracker.ts
 new file mode 100644
-index 0000000000..536540124f
+index 0000000000..16fedfdae6
 --- /dev/null
 +++ b/packages/issue-tracker-trello/src/server/TrelloIssueTracker.ts
-@@ -0,0 +1,612 @@
+@@ -0,0 +1,618 @@
 +/**
 + * Trello as an issue tracker. A scope is a board id, an issue is a card named by its shortLink,
 + * and a board's lists are the card states (an archived card is its own closed "Archived" state).
@@ -4115,6 +5098,12 @@ index 0000000000..536540124f
 +              ? [{ ...actor, id: member.id }]
 +              : [];
 +          }),
++          // The picker's list choices: display names (duplicates suffixed) with the ids a
++          // binding can name, categories as the detail page reports them.
++          lists: context.lists.map((list) => {
++            const state = context.listStates.get(list.id)!;
++            return { id: list.id, name: state.name, category: state.category };
++          }),
 +          assigneeSearch: false,
 +          truncated: false,
 +        };
@@ -4198,7 +5187,7 @@ index d8fc5f2186..8ceef5a16f 100644
  
  export function isStandaloneIssueTracker(api: IssueTrackerApi): api is StandaloneIssueTrackerApi {
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index 87c036762c..9cb6388744 100644
+index 1747ab986a..5e9d633a16 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
 @@ -1113,6 +1113,9 @@ importers:
