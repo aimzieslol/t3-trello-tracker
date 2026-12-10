@@ -9,7 +9,7 @@ move cards — from the UI and from agents.
 
 ## Compatibility
 
-Generated against `pingdotgg/t3code@89ac19476b` (see `BASE`). The changes are
+Generated against `pingdotgg/t3code@3a40544ee3` (see `BASE`). The changes are
 additive — one new package plus small registration edits — so forks near that
 base should apply cleanly. Older or newer forks may conflict in a few known
 spots: the migration registry (`Migrations.ts`), the WS handler map

@@ -1,5 +1,94 @@
+diff --git a/apps/mobile-nitro/src/features/settings/SourceControlScreens.tsx b/apps/mobile-nitro/src/features/settings/SourceControlScreens.tsx
+index 751f51e58c..5968a7b6db 100644
+--- a/apps/mobile-nitro/src/features/settings/SourceControlScreens.tsx
++++ b/apps/mobile-nitro/src/features/settings/SourceControlScreens.tsx
+@@ -1013,6 +1013,8 @@ function IssueTrackerProjectsSection(props: {
+   );
+   const [picks, setPicks] = useState<Partial<Record<ProjectId, ReadonlyArray<string>>>>({});
+   const [saving, setSaving] = useState(false);
++  const [creating, setCreating] = useState<ProjectId | null>(null);
++  const [failure, setFailure] = useState<string | null>(null);
+   const held = Object.values(picks).some((scopes) => scopes !== undefined);
+   if (held && !saving && !props.refreshing && !props.refreshFailed) setPicks({});
+   const busy = saving || (held && props.refreshing);
+@@ -1036,8 +1038,34 @@ function IssueTrackerProjectsSection(props: {
+     if (result._tag !== "Success") setPicks((current) => ({ ...current, [projectId]: before }));
+     setSaving(false);
+   };
++  const createBoard = async (project: { readonly id: ProjectId; readonly title: string }) => {
++    if (props.disabled || busy || creating !== null) return;
++    setCreating(project.id);
++    setFailure(null);
++    const result = await runAtomCommand(
++      appAtomRegistry,
++      issueTrackerEnvironment.provisionScope,
++      {
++        environmentId,
++        input: {
++          tracker: tracker.tracker,
++          ...(tracker.accountId === undefined ? {} : { accountId: tracker.accountId }),
++          projectId: project.id,
++          name: project.title,
++        },
++      },
++      { label: `create ${tracker.scopeNoun} for ${tracker.displayName}` },
++    );
++    setCreating(null);
++    if (result._tag !== "Success") {
++      setFailure(
++        issueTrackerConnectFailure(squashAtomCommandFailure(result)) ??
++          m(msg("The request failed.")),
++      );
++    }
++  };
+   const locked = props.disabled || busy;
+-  const rows = projects.map((project) => {
++  const rows = projects.flatMap((project) => {
+     // A project bound to another tracker or account keeps that binding; this row shows it unbound.
+     const value = bound(project.id);
+     const options = [
+@@ -1068,7 +1096,7 @@ function IssueTrackerProjectsSection(props: {
+               : [...value, key],
+         );
+       });
+-    return (
++    const row = (
+       <GroupedRow
+         key={project.id}
+         icon="folder"
+@@ -1083,6 +1111,22 @@ function IssueTrackerProjectsSection(props: {
+         {...(locked ? { tint: theme.tertiary } : { onPress: pick, chevron: true })}
+       />
+     );
++    if (tracker.provisioning !== true) return [row];
++    return [
++      row,
++      <GroupedRow
++        key={`${project.id}-create-board`}
++        icon="plus"
++        title={
++          creating === project.id
++            ? m(msg("Creating…"))
++            : m(msg`Create ${{ scope: tracker.scopeNoun }}`)
++        }
++        {...(locked || creating !== null
++          ? { tint: theme.tertiary }
++          : { onPress: () => void createBoard(project) })}
++      />,
++    ];
+   });
+   return (
+     <GroupedSection
+@@ -1092,6 +1136,7 @@ function IssueTrackerProjectsSection(props: {
+       )}
+     >
+       {rows}
++      {failure ? <Note tone="danger">{failure}</Note> : null}
+     </GroupedSection>
+   );
+ }
 diff --git a/apps/mobile/src/features/settings/components/IssueTrackerSection.tsx b/apps/mobile/src/features/settings/components/IssueTrackerSection.tsx
-index 78b6e61b4d..13108789ed 100644
+index 78b6e61b4d..a29ec5d363 100644
 --- a/apps/mobile/src/features/settings/components/IssueTrackerSection.tsx
 +++ b/apps/mobile/src/features/settings/components/IssueTrackerSection.tsx
 @@ -52,6 +52,10 @@ const TRACKER_MARKS: Partial<Record<string, { readonly box: number; readonly pat
@@ -13,6 +102,201 @@ index 78b6e61b4d..13108789ed 100644
  };
  
  /**
+@@ -277,9 +281,17 @@ export function IssueTrackerProjectRows(props: {
+   const bind = useAtomCommand(issueTrackerEnvironment.bindProject, {
+     label: `bind project to ${tracker.displayName}`,
+   });
++  const provision = useAtomCommand(issueTrackerEnvironment.provisionScope, {
++    label: `create ${tracker.scopeNoun} for ${tracker.displayName}`,
++  });
+   const projects = useProjects().filter((project) => project.environmentId === environmentId);
+   const [picks, setPicks] = useState<Partial<Record<ProjectId, ReadonlyArray<string>>>>({});
+   const [saving, setSaving] = useState(false);
++  const [creating, setCreating] = useState<ProjectId | null>(null);
++  const [failure, setFailure] = useState<{
++    readonly projectId: ProjectId;
++    readonly text: string;
++  } | null>(null);
+   const held = Object.values(picks).some((scopes) => scopes !== undefined);
+   if (held && !saving && !props.refreshing && !props.refreshFailed) setPicks({});
+   const busy = saving || (held && props.refreshing);
+@@ -301,7 +313,29 @@ export function IssueTrackerProjectRows(props: {
+     if (result._tag !== "Success") setPicks((current) => ({ ...current, [projectId]: before }));
+     setSaving(false);
+   };
+-  return projects.map((project) => {
++  const createBoard = async (project: { readonly id: ProjectId; readonly title: string }) => {
++    if (props.disabled || busy || creating !== null) return;
++    setCreating(project.id);
++    setFailure(null);
++    const result = await provision({
++      environmentId,
++      input: {
++        tracker: tracker.tracker,
++        ...(tracker.accountId === undefined ? {} : { accountId: tracker.accountId }),
++        projectId: project.id,
++        name: project.title,
++      },
++    });
++    setCreating(null);
++    if (result._tag !== "Success") {
++      setFailure({
++        projectId: project.id,
++        text:
++          issueTrackerConnectFailure(squashAtomCommandFailure(result)) ?? gt`The request failed.`,
++      });
++    }
++  };
++  return projects.flatMap((project) => {
+     // A project bound to another tracker or account keeps that binding; this row shows it unbound.
+     const value = bound(project.id);
+     const options = issueTrackerScopeOptions(tracker, value);
+@@ -312,7 +346,7 @@ export function IssueTrackerProjectRows(props: {
+           ? value.filter((scope) => scope !== key)
+           : [...value, key];
+     const locked = props.disabled || busy;
+-    return (
++    const menu = (
+       <Menu
+         key={project.id}
+         title={gt`${{ tracker: tracker.displayName }} ${{ scope: tracker.scopeNoun }} for ${{ project: project.title }}`}
+@@ -347,5 +381,26 @@ export function IssueTrackerProjectRows(props: {
+         />
+       </Menu>
+     );
++    if (tracker.provisioning !== true) return [menu];
++    return [
++      menu,
++      <SettingsRow
++        key={`${project.id}-create-board`}
++        icon="plus"
++        label={creating === project.id ? gt`Creating…` : gt`Create ${{ scope: tracker.scopeNoun }}`}
++        disabled={locked || creating !== null}
++        onPress={() => void createBoard(project)}
++      />,
++      ...(failure?.projectId === project.id
++        ? [
++            <SettingsRow
++              key={`${project.id}-create-board-failure`}
++              icon="info.circle"
++              label={failure.text}
++              disabled
++            />,
++          ]
++        : []),
++    ];
+   });
+ }
+diff --git a/apps/mobile/src/i18n/translations/de.json b/apps/mobile/src/i18n/translations/de.json
+index 34745a9ebd..ffc990a689 100644
+--- a/apps/mobile/src/i18n/translations/de.json
++++ b/apps/mobile/src/i18n/translations/de.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "20bcb51b72f81d18": "Trotzdem laden",
+   "ff043b6f11a3c75e": "Diese Datei ist zu groß für die Vorschau.",
+   "1cddd78588e82fc5": "Chats",
+diff --git a/apps/mobile/src/i18n/translations/en.json b/apps/mobile/src/i18n/translations/en.json
+index f236e6cd3c..ea3d0b6955 100644
+--- a/apps/mobile/src/i18n/translations/en.json
++++ b/apps/mobile/src/i18n/translations/en.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "20bcb51b72f81d18": "Load anyway",
+   "ff043b6f11a3c75e": "This file is too large to preview.",
+   "1cddd78588e82fc5": "Chats",
+diff --git a/apps/mobile/src/i18n/translations/es.json b/apps/mobile/src/i18n/translations/es.json
+index 319718aa31..52646746e5 100644
+--- a/apps/mobile/src/i18n/translations/es.json
++++ b/apps/mobile/src/i18n/translations/es.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "20bcb51b72f81d18": "Cargar de todos modos",
+   "ff043b6f11a3c75e": "Este archivo es demasiado grande para la vista previa.",
+   "1cddd78588e82fc5": "Chats",
+diff --git a/apps/mobile/src/i18n/translations/fr.json b/apps/mobile/src/i18n/translations/fr.json
+index 4679d21e9c..4595103d54 100644
+--- a/apps/mobile/src/i18n/translations/fr.json
++++ b/apps/mobile/src/i18n/translations/fr.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "20bcb51b72f81d18": "Charger quand même",
+   "ff043b6f11a3c75e": "Ce fichier est trop volumineux pour être prévisualisé.",
+   "1cddd78588e82fc5": "Discussions",
+diff --git a/apps/mobile/src/i18n/translations/ja.json b/apps/mobile/src/i18n/translations/ja.json
+index 3ef5f82484..6a53126db2 100644
+--- a/apps/mobile/src/i18n/translations/ja.json
++++ b/apps/mobile/src/i18n/translations/ja.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "20bcb51b72f81d18": "そのまま読み込む",
+   "ff043b6f11a3c75e": "このファイルは大きすぎてプレビューできません。",
+   "1cddd78588e82fc5": "チャット",
+diff --git a/apps/mobile/src/i18n/translations/ko.json b/apps/mobile/src/i18n/translations/ko.json
+index 82b0ba18eb..529100c8c9 100644
+--- a/apps/mobile/src/i18n/translations/ko.json
++++ b/apps/mobile/src/i18n/translations/ko.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "20bcb51b72f81d18": "그래도 불러오기",
+   "ff043b6f11a3c75e": "이 파일은 너무 커서 미리 볼 수 없습니다.",
+   "1cddd78588e82fc5": "채팅",
+diff --git a/apps/mobile/src/i18n/translations/pl.json b/apps/mobile/src/i18n/translations/pl.json
+index 55371fa6b8..53c3b97cc4 100644
+--- a/apps/mobile/src/i18n/translations/pl.json
++++ b/apps/mobile/src/i18n/translations/pl.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "20bcb51b72f81d18": "Wczytaj mimo to",
+   "ff043b6f11a3c75e": "Ten plik jest za duży, aby wyświetlić podgląd.",
+   "1cddd78588e82fc5": "Czaty",
+diff --git a/apps/mobile/src/i18n/translations/pt-BR.json b/apps/mobile/src/i18n/translations/pt-BR.json
+index f4aa617cc0..8b49e22fd9 100644
+--- a/apps/mobile/src/i18n/translations/pt-BR.json
++++ b/apps/mobile/src/i18n/translations/pt-BR.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "20bcb51b72f81d18": "Carregar mesmo assim",
+   "ff043b6f11a3c75e": "Este arquivo é grande demais para a prévia.",
+   "1cddd78588e82fc5": "Chats",
+diff --git a/apps/mobile/src/i18n/translations/ru.json b/apps/mobile/src/i18n/translations/ru.json
+index b54610de1e..afcd72ed10 100644
+--- a/apps/mobile/src/i18n/translations/ru.json
++++ b/apps/mobile/src/i18n/translations/ru.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "20bcb51b72f81d18": "Всё равно загрузить",
+   "ff043b6f11a3c75e": "Этот файл слишком большой для предпросмотра.",
+   "1cddd78588e82fc5": "Чаты",
+diff --git a/apps/mobile/src/i18n/translations/sv.json b/apps/mobile/src/i18n/translations/sv.json
+index c736ffcae9..e5aa955b32 100644
+--- a/apps/mobile/src/i18n/translations/sv.json
++++ b/apps/mobile/src/i18n/translations/sv.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "20bcb51b72f81d18": "Läs in ändå",
+   "ff043b6f11a3c75e": "Filen är för stor för att förhandsgranska.",
+   "1cddd78588e82fc5": "Chattar",
+diff --git a/apps/mobile/src/i18n/translations/zh.json b/apps/mobile/src/i18n/translations/zh.json
+index c11d7b267a..052b380a7d 100644
+--- a/apps/mobile/src/i18n/translations/zh.json
++++ b/apps/mobile/src/i18n/translations/zh.json
+@@ -1,4 +1,5 @@
+ {
++  "b06048971990ef3c": ["Create ", ["scope"]],
+   "20bcb51b72f81d18": "仍要加载",
+   "ff043b6f11a3c75e": "此文件太大，无法预览。",
+   "1cddd78588e82fc5": "聊天",
 diff --git a/apps/server/package.json b/apps/server/package.json
 index d6764d3ce6..4fd574bc18 100644
 --- a/apps/server/package.json
@@ -200,27 +484,38 @@ index a0c3999812..42ec13f7b3 100644
                  subjectId: input.subjectId,
                  content: input.content,
 diff --git a/apps/server/src/issue/IssueTrackerConnections.test.ts b/apps/server/src/issue/IssueTrackerConnections.test.ts
-index 58e501d700..d25e0bca4e 100644
+index 58e501d700..c4536cc18c 100644
 --- a/apps/server/src/issue/IssueTrackerConnections.test.ts
 +++ b/apps/server/src/issue/IssueTrackerConnections.test.ts
-@@ -32,7 +32,14 @@ describe("IssueTrackerConnections", () => {
+@@ -26,13 +26,25 @@ describe("IssueTrackerConnections", () => {
+     const probing = Deferred.makeUnsafe<void>();
+     const released = Deferred.makeUnsafe<void>();
+     let random = 0;
++    let provisions = 0;
+     const tracker = {
+       kind: LINEAR,
+       standalone: {
          tracker: LINEAR,
          host: "linear.app",
          credential: { label: "API key", helpUrl: null },
 +        provisioning: true,
        },
 +      provisionScope: () =>
-+        Effect.succeed({
-+          scope: "board_1",
-+          defaultListId: "list_todo",
-+          closedListIds: ["list_done"],
-+        }),
++        Effect.sync(() => {
++          provisions += 1;
++        }).pipe(
++          Effect.as({
++            scope: "board_1",
++            defaultListId: "list_todo",
++            closedListIds: ["list_done"],
++          }),
++        ),
        probeCredential: ({ token }: { readonly token: string }) =>
          token === "bad"
            ? Effect.fail(
-@@ -105,6 +112,24 @@ describe("IssueTrackerConnections", () => {
-         bindings: { work: { tracker: LINEAR, scope: "ENG" } },
-         accountBindings: { home: { tracker: LINEAR, accountId, scope: "ENG" } },
+@@ -91,6 +103,29 @@ describe("IssueTrackerConnections", () => {
+         "issue-tracker-bGluZWFy-token": "work",
+         [`issue-tracker-bGluZWFy-account-${accountId}-token`]: "home",
        });
 +      // Provisioning creates the scope and binds the project with its hints in one step.
 +      const provisioned = yield* connections.provisionScope({
@@ -236,15 +531,20 @@ index 58e501d700..d25e0bca4e 100644
 +      expect((yield* connections.list).bindings).toMatchObject({
 +        work: { scope: "board_1", defaultListId: "list_todo", closedListIds: ["list_done"] },
 +      });
-+      yield* connections.bindProject({
-+        projectId: "work" as ProjectId,
-+        binding: { tracker: LINEAR, scope: "ENG" },
-+      });
-       // An older client offers the added account's project as unbound; its unbind leaves it.
-       yield* connections.bindProject({ projectId: "home" as ProjectId, binding: null });
-       expect((yield* connections.list).accountBindings).toHaveProperty("home");
++      // Provisioning again returns the bound board instead of creating another one.
++      expect(
++        yield* connections.provisionScope({
++          tracker: LINEAR,
++          projectId: "work" as ProjectId,
++          name: "New board",
++        }),
++      ).toEqual(provisioned);
++      expect(provisions).toBe(1);
+       yield* connections.bindProject({
+         projectId: "work" as ProjectId,
+         binding: { tracker: LINEAR, scope: "ENG" },
 diff --git a/apps/server/src/issue/IssueTrackerConnections.ts b/apps/server/src/issue/IssueTrackerConnections.ts
-index 624cf55fe8..3e4c11e546 100644
+index 624cf55fe8..2b1a675975 100644
 --- a/apps/server/src/issue/IssueTrackerConnections.ts
 +++ b/apps/server/src/issue/IssueTrackerConnections.ts
 @@ -19,12 +19,15 @@ import {
@@ -277,7 +577,7 @@ index 624cf55fe8..3e4c11e546 100644
    }
  >()("t3/issue/IssueTrackerConnections") {}
  
-@@ -345,21 +355,97 @@ const make = Effect.gen(function* () {
+@@ -345,21 +355,115 @@ const make = Effect.gen(function* () {
            Effect.mapError(secretFailure(anyTracker, "The project bindings could not be read.")),
          )).get(input.projectId);
        if (current !== undefined && current.accountId !== input.accountId) return;
@@ -334,6 +634,24 @@ index 624cf55fe8..3e4c11e546 100644
 +      });
 +    }
 +    yield* requireAccount(api.kind, input.accountId);
++    // Idempotent for auto-triggering clients: a project already bound to this tracker and
++    // account keeps its board instead of minting another one on every call.
++    const existing = (yield* bindings
++      .list(input.projectId)
++      .pipe(
++        Effect.mapError(secretFailure(input.tracker, "The project bindings could not be read.")),
++      )).get(input.projectId);
++    if (
++      existing !== undefined &&
++      existing.tracker === input.tracker &&
++      (existing.accountId ?? null) === (input.accountId ?? null)
++    ) {
++      return {
++        scope: existing.scope,
++        ...(existing.defaultListId === undefined ? {} : { defaultListId: existing.defaultListId }),
++        ...(existing.closedListIds === undefined ? {} : { closedListIds: existing.closedListIds }),
++      };
++    }
 +    const provisioned = yield* Effect.provideService(
 +      api.provisionScope({ name: input.name }),
 +      IssueTrackerHost.IssueTrackerAccount,
@@ -788,7 +1106,7 @@ index 451f814a9c..deb9bf86ff 100644
    );
  }
 diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
-index 272dea3fe7..b950b95ea7 100644
+index 5f972168e5..6ba7310348 100644
 --- a/apps/web/src/i18n/translations/de.json
 +++ b/apps/web/src/i18n/translations/de.json
 @@ -1,4 +1,5 @@
@@ -798,7 +1116,7 @@ index 272dea3fe7..b950b95ea7 100644
    "80b5e637e4e2b99b": "Kommentare müssen an einer Zeile innerhalb des Diffs verankert sein.",
    "ee478f4526b4ca8f": "Thread",
 diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
-index 45e9944257..2b36214d09 100644
+index 9495f08486..83d4bebc75 100644
 --- a/apps/web/src/i18n/translations/en.json
 +++ b/apps/web/src/i18n/translations/en.json
 @@ -1,4 +1,5 @@
@@ -808,7 +1126,7 @@ index 45e9944257..2b36214d09 100644
    "80b5e637e4e2b99b": "Comments must be anchored to a line within the diff.",
    "ee478f4526b4ca8f": "Thread",
 diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
-index 62b1ed93f9..7a21b1e602 100644
+index d3b413ae5f..6cb9a56b81 100644
 --- a/apps/web/src/i18n/translations/es.json
 +++ b/apps/web/src/i18n/translations/es.json
 @@ -1,4 +1,5 @@
@@ -818,7 +1136,7 @@ index 62b1ed93f9..7a21b1e602 100644
    "80b5e637e4e2b99b": "Los comentarios deben estar vinculados a una línea dentro del diff.",
    "ee478f4526b4ca8f": "Hilo",
 diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
-index 36888c5882..86d4c47c1c 100644
+index 8c72cf743b..4de8248057 100644
 --- a/apps/web/src/i18n/translations/fr.json
 +++ b/apps/web/src/i18n/translations/fr.json
 @@ -1,4 +1,5 @@
@@ -828,7 +1146,7 @@ index 36888c5882..86d4c47c1c 100644
    "80b5e637e4e2b99b": "Les commentaires doivent être rattachés à une ligne du diff.",
    "ee478f4526b4ca8f": "Fil",
 diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
-index 9a68160940..925dee80b8 100644
+index 25f52977fc..4cd4832b35 100644
 --- a/apps/web/src/i18n/translations/ja.json
 +++ b/apps/web/src/i18n/translations/ja.json
 @@ -1,4 +1,5 @@
@@ -838,7 +1156,7 @@ index 9a68160940..925dee80b8 100644
    "80b5e637e4e2b99b": "コメントは差分内の行に紐付ける必要があります。",
    "ee478f4526b4ca8f": "スレッド",
 diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
-index 99cc923d00..8a04598430 100644
+index dcf499663b..4dfa9126f5 100644
 --- a/apps/web/src/i18n/translations/ko.json
 +++ b/apps/web/src/i18n/translations/ko.json
 @@ -1,4 +1,5 @@
@@ -848,7 +1166,7 @@ index 99cc923d00..8a04598430 100644
    "80b5e637e4e2b99b": "댓글은 diff 내의 줄에 연결해야 합니다.",
    "ee478f4526b4ca8f": "스레드",
 diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
-index 579fab5a6a..41dd1b51bd 100644
+index 2b37b51985..adf2b026f2 100644
 --- a/apps/web/src/i18n/translations/pl.json
 +++ b/apps/web/src/i18n/translations/pl.json
 @@ -1,4 +1,5 @@
@@ -858,7 +1176,7 @@ index 579fab5a6a..41dd1b51bd 100644
    "80b5e637e4e2b99b": "Komentarze muszą być przypisane do wiersza w diffie.",
    "ee478f4526b4ca8f": "Wątek",
 diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
-index 0f2afc5b6c..94bb4901a2 100644
+index 1d5ff9c9c7..4720eeba4f 100644
 --- a/apps/web/src/i18n/translations/pt-BR.json
 +++ b/apps/web/src/i18n/translations/pt-BR.json
 @@ -1,4 +1,5 @@
@@ -868,7 +1186,7 @@ index 0f2afc5b6c..94bb4901a2 100644
    "80b5e637e4e2b99b": "Os comentários devem estar vinculados a uma linha dentro do diff.",
    "ee478f4526b4ca8f": "Thread",
 diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
-index 9939a6951d..b86c427072 100644
+index 1383f55300..bb4b8fd48f 100644
 --- a/apps/web/src/i18n/translations/ru.json
 +++ b/apps/web/src/i18n/translations/ru.json
 @@ -1,4 +1,5 @@
@@ -878,7 +1196,7 @@ index 9939a6951d..b86c427072 100644
    "80b5e637e4e2b99b": "Комментарии должны быть привязаны к строке внутри diff.",
    "ee478f4526b4ca8f": "Тред",
 diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
-index e8260a00f6..e93cfeb707 100644
+index e2fd4965c1..a16dce53f0 100644
 --- a/apps/web/src/i18n/translations/sv.json
 +++ b/apps/web/src/i18n/translations/sv.json
 @@ -1,4 +1,5 @@
@@ -888,7 +1206,7 @@ index e8260a00f6..e93cfeb707 100644
    "80b5e637e4e2b99b": "Kommentarer måste förankras på en rad i diffen.",
    "ee478f4526b4ca8f": "Tråd",
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
-index d738d10cf8..faacf49c24 100644
+index 5094a524ba..7b15098198 100644
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
 @@ -1,4 +1,5 @@
